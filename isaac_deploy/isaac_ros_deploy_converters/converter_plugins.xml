@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+<library path="isaac_ros_deploy_converters_plugin">
+  <class
+    type="isaac_ros_deploy_converters::BuiltInConverterPlugin"
+    base_class_type="isaac_ros_deploy_converters::ConverterPlugin">
+    <description>Built-in Isaac ROS Deploy input and output converters.</description>
+  </class>
+</library>

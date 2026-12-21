@@ -31,6 +31,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/JointCommand.msg"
   "msg/JointCommandTrajectory.msg"
   "msg/ReferenceMotionState.msg"
+  "msg/ReferenceMotionTrajectory.msg"
+  "srv/LoadReferenceMotion.srv"
   DEPENDENCIES std_msgs geometry_msgs builtin_interfaces
 )
 

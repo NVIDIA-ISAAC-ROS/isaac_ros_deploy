@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+<package format="3">
+  <name>isaac_ros_deploy_converter_test_plugins</name>
+  <version>5.2.0</version>
+  <description>
+    Converter plugins built the way a downstream package adds its own converters. Used by the
+    Isaac ROS Deploy converter tests.
+  </description>
+  <maintainer email="isaac-ros-maintainers@nvidia.com">Isaac ROS Maintainers</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>isaac_ros_deploy_converters_core</depend>
+  <depend>pluginlib</depend>
+  <depend>python3-torch-pip-shim</depend>
+  <depend>rclcpp</depend>
+  <depend>std_msgs</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

@@ -25,11 +25,15 @@ namespace isaac_deploy_core
 expected<std::unique_ptr<InferenceRunner>> InferenceRunner::create(const Config & config)
 {
   if (config.runner_type == "triton") {
-    TritonRunnerConfig triton_config{.model_path = config.model_path};
+    TritonRunnerConfig triton_config{.model_path = config.model_path, .use_cpu = config.use_cpu};
     return TritonRunner::create(triton_config);
   }
 
   if (config.runner_type == "mock") {
+    if (config.use_cpu) {
+      return tl::unexpected(
+          make_error(Error::Code::kInvalidArgument, "The mock runner does not support use_cpu"));
+    }
     return MockRunner::create();
   }
 

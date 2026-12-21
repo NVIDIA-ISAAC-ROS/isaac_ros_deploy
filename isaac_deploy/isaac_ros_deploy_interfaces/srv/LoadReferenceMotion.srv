@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Load a reference motion file on the player host and transition to it smoothly from
+# the current reference.
+string motion_file_path
+---
+bool success
+string message

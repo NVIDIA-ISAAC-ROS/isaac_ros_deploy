@@ -17,6 +17,7 @@
 #include "isaac_deploy_core/inference_controller/config_parser.hpp"
 
 #include <cmath>
+#include <limits>
 #include <unordered_set>
 #include <utility>
 
@@ -134,6 +135,38 @@ expected<std::optional<double>> parse_pipeline_frequency(const YAML::Node & conf
 }
 
 }    // namespace
+
+expected<int> resolve_decimation(
+  const int64_t requested,
+  const double control_rate_hz,
+  const std::optional<double> frequency_hz)
+{
+  constexpr int64_t kMaxDecimation = std::numeric_limits<int>::max();
+  if (requested < 0 || requested > kMaxDecimation) {
+    return tl::unexpected(
+      make_error(
+        Error::Code::kInvalidArgument,
+        "decimation must be positive, or 0 to derive it from the graph frequency"));
+  }
+  if (requested > 0) {
+    return static_cast<int>(requested);
+  }
+
+  const double graph_frequency_hz = frequency_hz.value_or(kDefaultGraphFrequencyHz);
+  const double ratio = control_rate_hz / graph_frequency_hz;
+  if (!std::isfinite(ratio) || ratio < 0.5 || ratio > kMaxDecimation ||
+    std::abs(ratio - std::round(ratio)) > 1e-6)
+  {
+    return tl::unexpected(
+      make_error(
+        Error::Code::kInvalidArgument,
+        "Control rate " + std::to_string(control_rate_hz) +
+        " Hz is not a whole multiple of the graph frequency " +
+        std::to_string(graph_frequency_hz) +
+        " Hz. Set a positive decimation explicitly."));
+  }
+  return static_cast<int>(std::lround(ratio));
+}
 
 expected<GraphConfig> parse_graph_config(const YAML::Node & root)
 {

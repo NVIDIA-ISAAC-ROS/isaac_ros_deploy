@@ -18,7 +18,10 @@
 
 #include <array>
 #include <cmath>
-#include <mutex>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "geometry_msgs/msg/pose_stamped.hpp"
@@ -26,8 +29,10 @@
 #include "geometry_msgs/msg/twist_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "isaac_common/tracing/nvtx_scope.hpp"
+#include "isaac_ros_deploy_converters/converters/reference_trajectory_sampler.hpp"
 #include "isaac_ros_deploy_interfaces/msg/body_command.hpp"
 #include "isaac_ros_deploy_interfaces/msg/joint_command.hpp"
+#include "isaac_ros_deploy_interfaces/msg/reference_motion_trajectory.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp/serialization.hpp"
 #include "sensor_msgs/msg/image.hpp"
@@ -416,6 +421,165 @@ private:
   std::vector<std::string> message_joint_names_;
 };
 
+/// Samples the most recent ReferenceMotionTrajectory at the policy's evaluation times.
+///
+/// Single-frame inputs get the reference at the evaluation time, shaped [1, J] for joints
+/// or [1, B, width] for bodies. Time-series inputs (temporal sampling on the axis right after
+/// the batch axis) get T samples at now + k * period, shaped [1, T, J] or [1, T, B, width].
+/// New trajectories cross-fade from the previous one.
+class ReferenceTrajectoryConverter : public MessageToTensorConverter
+{
+public:
+  ReferenceTrajectoryConverter(std::string kind, ReferenceQuantity quantity)
+  : kind_(std::move(kind)), quantity_(quantity) {}
+
+  std::string get_kind() const override {return kind_;}
+  std::string get_message_type() const override
+  {
+    return "isaac_ros_deploy_interfaces/msg/ReferenceMotionTrajectory";
+  }
+
+  void configure(const InputTermLayout & layout) override
+  {
+    // Rank of a single-frame input: [batch, joints] or [batch, bodies, width].
+    const std::size_t single_frame_rank = is_joint_quantity(quantity_) ? 2 : 3;
+    // Time-series inputs insert the time axis right after the batch axis.
+    constexpr std::size_t kTimeAxis = 1;
+    constexpr double kNanosecondsPerMillisecond = 1e6;
+
+    if (!layout.temporal_sampling.has_value()) {
+      if (layout.shape.size() > single_frame_rank && layout.shape[kTimeAxis] != 1) {
+        throw std::invalid_argument(
+                kind_ + ": inputs with several samples per element require a temporal axis "
+                "and temporal_period_ms");
+      }
+      num_samples_ = 1;
+      temporal_ = false;
+      return;
+    }
+    if (layout.temporal_sampling->axis != kTimeAxis || layout.shape.size() <= kTimeAxis) {
+      throw std::invalid_argument(
+        kind_ + ": the temporal axis must directly follow the batch axis");
+    }
+    if (layout.shape[kTimeAxis] < 1) {
+      throw std::invalid_argument(kind_ + ": time-series inputs need at least one sample");
+    }
+    num_samples_ = layout.shape[kTimeAxis];
+    period_ns_ = std::llround(layout.temporal_sampling->period_ms * kNanosecondsPerMillisecond);
+    temporal_ = true;
+  }
+
+  torch::Tensor convert(const std::shared_ptr<rclcpp::SerializedMessage> & msg) override
+  {
+    // Without an evaluation time, evaluate at the trajectory's own stamp.
+    track(msg, 0);
+    return convert_at(msg, rclcpp::Time(sampler_.current().stamp_ns));
+  }
+
+  torch::Tensor convert_at(
+    const std::shared_ptr<rclcpp::SerializedMessage> & msg, const rclcpp::Time & stamp) override
+  {
+    const int64_t now_ns = stamp.nanoseconds();
+    track(msg, now_ns);
+
+    std::vector<int64_t> times_ns;
+    times_ns.reserve(static_cast<std::size_t>(num_samples_));
+    for (int64_t k = 0; k < num_samples_; ++k) {
+      times_ns.push_back(now_ns + k * period_ns_);
+    }
+    const auto values = sampler_.sample(quantity_, times_ns, now_ns);
+
+    std::vector<int64_t> shape{1};
+    if (temporal_) {
+      shape.push_back(num_samples_);
+    }
+    shape.push_back(static_cast<int64_t>(sampler_.current().names(quantity_).size()));
+    const auto width = static_cast<int64_t>(reference_quantity_width(quantity_));
+    if (!is_joint_quantity(quantity_)) {
+      shape.push_back(width);
+    }
+    return torch::tensor(std::vector<float>(values.begin(), values.end()), torch::kFloat32)
+           .reshape(shape);
+  }
+
+  isaac_deploy_core::TensorSpec get_tensor_spec() const override
+  {
+    if (!sampler_.has_trajectory()) {
+      return {};
+    }
+    std::vector<std::vector<std::string>> names{{}};
+    if (temporal_) {
+      names.emplace_back();
+    }
+    names.push_back(sampler_.current().names(quantity_));
+    if (!is_joint_quantity(quantity_)) {
+      names.push_back(
+        quantity_ == ReferenceQuantity::kBodyRotation ?
+        std::vector<std::string>{"x", "y", "z", "w"} :
+        std::vector<std::string>{"x", "y", "z"});
+    }
+    return {.names = names};
+  }
+
+  void reset() override
+  {
+    sampler_.reset();
+    latest_message_.reset();
+  }
+
+private:
+  /// Start tracking `msg` if it is a newly received trajectory.
+  void track(const std::shared_ptr<rclcpp::SerializedMessage> & msg, int64_t now_ns)
+  {
+    if (msg == latest_message_) {
+      return;
+    }
+    auto parsed = parse(msg);
+    // Validate before tracking, so that an unusable trajectory leaves the earlier one in place.
+    if (parsed->names(quantity_).empty()) {
+      throw std::runtime_error(
+              kind_ + ": trajectory has no " +
+              (is_joint_quantity(quantity_) ? "joints" : "bodies"));
+    }
+    if (parsed->values(quantity_).empty()) {
+      throw std::runtime_error(kind_ + ": trajectory does not provide this quantity");
+    }
+    if (sampler_.has_trajectory() &&
+      sampler_.current().names(quantity_) != parsed->names(quantity_))
+    {
+      // Reordering indices are computed once at activation, so the element order is fixed.
+      throw std::runtime_error(kind_ + ": element names changed between trajectories");
+    }
+    sampler_.update(std::move(parsed), now_ns);
+    latest_message_ = msg;
+  }
+
+  /// Parse a trajectory message once for all converters reading it on this thread.
+  static std::shared_ptr<const ReferenceTrajectory> parse(
+    const std::shared_ptr<rclcpp::SerializedMessage> & msg)
+  {
+    thread_local std::weak_ptr<rclcpp::SerializedMessage> cached_message;
+    thread_local std::shared_ptr<const ReferenceTrajectory> cached_trajectory;
+    if (cached_message.lock() != msg) {
+      isaac_ros_deploy_interfaces::msg::ReferenceMotionTrajectory trajectory;
+      rclcpp::Serialization<isaac_ros_deploy_interfaces::msg::ReferenceMotionTrajectory>()
+      .deserialize_message(msg.get(), &trajectory);
+      cached_trajectory =
+        std::make_shared<const ReferenceTrajectory>(ReferenceTrajectory::from_message(trajectory));
+      cached_message = msg;
+    }
+    return cached_trajectory;
+  }
+
+  std::string kind_;
+  ReferenceQuantity quantity_;
+  bool temporal_ = false;
+  int64_t num_samples_ = 1;
+  int64_t period_ns_ = 0;
+  ReferenceTrajectorySampler sampler_;
+  std::shared_ptr<rclcpp::SerializedMessage> latest_message_;
+};
+
 // ============================================================================
 // Twist converter
 // ============================================================================
@@ -652,100 +816,109 @@ public:
 
 }  // namespace
 
-void initialize_input_converters()
+void register_input_converters(MessageToTensorConverterRegistry & registry)
 {
-  static std::once_flag flag;
-  std::call_once(
-    flag, []() {
-      auto & registry = MessageToTensorConverterRegistry::instance();
-
-      registry.register_converter(
-        "state/joint/position", "sensor_msgs/msg/JointState",
-        [](const std::string &) {
-          return std::make_shared<JointPosConverter>();
-        });
-      registry.register_converter(
-        "state/joint/velocity", "sensor_msgs/msg/JointState",
-        [](const std::string &) {
-          return std::make_shared<JointVelConverter>();
-        });
-      registry.register_converter(
-        "state/body/rotation", "sensor_msgs/msg/Imu",
-        [](const std::string &) {
-          return std::make_shared<AnchorBodyRotConverter>();
-        });
-      registry.register_converter(
-        "state/body/position", "geometry_msgs/msg/PoseStamped",
-        [](const std::string &) {
-          return std::make_shared<PoseStampedPositionConverter>();
-        });
-      registry.register_converter(
-        "state/body/rotation", "geometry_msgs/msg/PoseStamped",
-        [](const std::string &) {
-          return std::make_shared<PoseStampedRotationConverter>();
-        });
-      registry.register_converter(
-        "state/body/rotation_6d", "geometry_msgs/msg/PoseStamped",
-        [](const std::string &) {
-          return std::make_shared<PoseStampedRotation6DConverter>();
-        });
-      registry.register_converter(
-        "state/body/angular_velocity", "sensor_msgs/msg/Imu",
-        [](const std::string &) {
-          return std::make_shared<RootBodyAngVelConverter>();
-        });
-      registry.register_converter(
-        "command/body/rotation", "isaac_ros_deploy_interfaces/msg/BodyCommand",
-        [](const std::string &) {
-          return std::make_shared<RefMotionBodyRotConverter>();
-        });
-      registry.register_converter(
-        "command/joint/position", "isaac_ros_deploy_interfaces/msg/JointCommand",
-        [](const std::string &) {
-          return std::make_shared<RefMotionJointPosConverter>();
-        });
-      registry.register_converter(
-        "command/joint/velocity", "isaac_ros_deploy_interfaces/msg/JointCommand",
-        [](const std::string &) {
-          return std::make_shared<RefMotionJointVelConverter>();
-        });
-      // Default for velocity_command: Twist (registered first).
-      registry.register_converter(
-        "command/body/velocity", "geometry_msgs/msg/Twist",
-        [](const std::string &) {
-          return std::make_shared<TwistConverter>();
-        });
-      // Alternative for velocity_command: TwistStamped.
-      registry.register_converter(
-        "command/body/velocity", "geometry_msgs/msg/TwistStamped",
-        [](const std::string &) {
-          return std::make_shared<TwistStampedConverter>();
-        });
-      registry.register_converter(
-        "command/body/velocity_height", "geometry_msgs/msg/Twist",
-        [](const std::string &) {
-          return std::make_shared<VelocityHeightCommandsConverter>();
-        });
-      registry.register_converter(
-        "state/body/linear_velocity", "nav_msgs/msg/Odometry",
-        [](const std::string &) {
-          return std::make_shared<RootLinVelConverter>();
-        });
-      registry.register_converter(
-        "state/camera/image", "sensor_msgs/msg/Image",
-        [](const std::string &) {
-          return std::make_shared<ImageConverter>();
-        });
-      registry.register_converter(
-        "command/body/target_position", "isaac_ros_deploy_interfaces/msg/BodyCommand",
-        [](const std::string &) {
-          return std::make_shared<BodyCommandPositionConverter>();
-        });
-      registry.register_converter(
-        "command/body/target_rotation", "isaac_ros_deploy_interfaces/msg/BodyCommand",
-        [](const std::string &) {
-          return std::make_shared<BodyCommandRotationConverter>();
-        });
+  registry.register_converter(
+    "state/joint/position", "sensor_msgs/msg/JointState",
+    [](const std::string &) {
+      return std::make_shared<JointPosConverter>();
+    });
+  registry.register_converter(
+    "state/joint/velocity", "sensor_msgs/msg/JointState",
+    [](const std::string &) {
+      return std::make_shared<JointVelConverter>();
+    });
+  registry.register_converter(
+    "state/body/rotation", "sensor_msgs/msg/Imu",
+    [](const std::string &) {
+      return std::make_shared<AnchorBodyRotConverter>();
+    });
+  registry.register_converter(
+    "state/body/position", "geometry_msgs/msg/PoseStamped",
+    [](const std::string &) {
+      return std::make_shared<PoseStampedPositionConverter>();
+    });
+  registry.register_converter(
+    "state/body/rotation", "geometry_msgs/msg/PoseStamped",
+    [](const std::string &) {
+      return std::make_shared<PoseStampedRotationConverter>();
+    });
+  registry.register_converter(
+    "state/body/rotation_6d", "geometry_msgs/msg/PoseStamped",
+    [](const std::string &) {
+      return std::make_shared<PoseStampedRotation6DConverter>();
+    });
+  registry.register_converter(
+    "state/body/angular_velocity", "sensor_msgs/msg/Imu",
+    [](const std::string &) {
+      return std::make_shared<RootBodyAngVelConverter>();
+    });
+  registry.register_converter(
+    "command/body/rotation", "isaac_ros_deploy_interfaces/msg/BodyCommand",
+    [](const std::string &) {
+      return std::make_shared<RefMotionBodyRotConverter>();
+    });
+  registry.register_converter(
+    "command/joint/position", "isaac_ros_deploy_interfaces/msg/JointCommand",
+    [](const std::string &) {
+      return std::make_shared<RefMotionJointPosConverter>();
+    });
+  registry.register_converter(
+    "command/joint/velocity", "isaac_ros_deploy_interfaces/msg/JointCommand",
+    [](const std::string &) {
+      return std::make_shared<RefMotionJointVelConverter>();
+    });
+  const std::vector<std::pair<std::string, ReferenceQuantity>> trajectory_kinds{
+    {"command/joint/position", ReferenceQuantity::kJointPosition},
+    {"command/joint/velocity", ReferenceQuantity::kJointVelocity},
+    {"command/body/position", ReferenceQuantity::kBodyPosition},
+    {"command/body/rotation", ReferenceQuantity::kBodyRotation},
+    {"command/body/linear_velocity", ReferenceQuantity::kBodyLinearVelocity},
+    {"command/body/angular_velocity", ReferenceQuantity::kBodyAngularVelocity}};
+  const std::string trajectory_type = "isaac_ros_deploy_interfaces/msg/ReferenceMotionTrajectory";
+  for (const auto & [kind, quantity] : trajectory_kinds) {
+    registry.register_converter(
+      kind, trajectory_type,
+      [kind, quantity](const std::string &) {
+        return std::make_shared<ReferenceTrajectoryConverter>(kind, quantity);
+      });
+  }
+  // Twist is the default for command/body/velocity (registered first).
+  registry.register_converter(
+    "command/body/velocity", "geometry_msgs/msg/Twist",
+    [](const std::string &) {
+      return std::make_shared<TwistConverter>();
+    });
+  // TwistStamped is an explicitly selectable alternative.
+  registry.register_converter(
+    "command/body/velocity", "geometry_msgs/msg/TwistStamped",
+    [](const std::string &) {
+      return std::make_shared<TwistStampedConverter>();
+    });
+  registry.register_converter(
+    "command/body/velocity_height", "geometry_msgs/msg/Twist",
+    [](const std::string &) {
+      return std::make_shared<VelocityHeightCommandsConverter>();
+    });
+  registry.register_converter(
+    "state/body/linear_velocity", "nav_msgs/msg/Odometry",
+    [](const std::string &) {
+      return std::make_shared<RootLinVelConverter>();
+    });
+  registry.register_converter(
+    "state/camera/image", "sensor_msgs/msg/Image",
+    [](const std::string &) {
+      return std::make_shared<ImageConverter>();
+    });
+  registry.register_converter(
+    "command/body/target_position", "isaac_ros_deploy_interfaces/msg/BodyCommand",
+    [](const std::string &) {
+      return std::make_shared<BodyCommandPositionConverter>();
+    });
+  registry.register_converter(
+    "command/body/target_rotation", "isaac_ros_deploy_interfaces/msg/BodyCommand",
+    [](const std::string &) {
+      return std::make_shared<BodyCommandRotationConverter>();
     });
 }
 

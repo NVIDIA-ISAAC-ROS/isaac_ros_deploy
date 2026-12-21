@@ -3,6 +3,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -15,7 +17,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ROS2 node that publishes random noise tensors for diffusion-based policies.
+"""
+ROS2 node that publishes random noise tensors for diffusion-based policies.
 
 Some policies (e.g. GR00T) use a diffusion action head that requires
 random initial noise as an input. This node finds graph inputs named
@@ -45,7 +48,8 @@ _INITIAL_NOISE_INPUT_NAME = 'initial_noise'
 
 
 def _find_initial_noise_inputs(config: dict) -> list[dict]:
-    """Find graph-level model inputs named ``initial_noise``.
+    """
+    Find graph-level model inputs named ``initial_noise``.
 
     Graph inputs are listed under ``pipeline.inputs.<model>`` in the config.
     They are not produced by an upstream model via ``data_flow`` and therefore

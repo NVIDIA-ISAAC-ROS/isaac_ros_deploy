@@ -19,9 +19,11 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <future>
 #include <sstream>
 #include <thread>
@@ -116,12 +118,13 @@ void InferenceComplete(
   }
 }
 
-/// Callback invoked when an inference request is released. Sets a barrier promise.
+/// Callback invoked when Triton returns request ownership: deletes it and sets a barrier.
 void InferRequestRelease(
   TRITONSERVER_InferenceRequest * request, const uint32_t flags, void * userp)
 {
-  (void)request;
-  (void)flags;
+  if ((flags & TRITONSERVER_REQUEST_RELEASE_ALL) != 0) {
+    TRITONSERVER_InferenceRequestDelete(request);
+  }
   auto * barrier = reinterpret_cast<std::promise<void> *>(userp);
   if (barrier != nullptr) {
     barrier->set_value();
@@ -232,6 +235,44 @@ std::vector<TensorMetadata> parse_tensor_array(const std::string & json, const s
   return result;
 }
 
+/// Serialize a Triton message to JSON. Deletes the message.
+expected<std::string> message_to_json(TRITONSERVER_Message * message)
+{
+  const char * json_buf{nullptr};
+  size_t json_size{0};
+  TRITONSERVER_Error * err = TRITONSERVER_MessageSerializeToJson(message, &json_buf, &json_size);
+  if (err != nullptr) {
+    const std::string msg = TRITONSERVER_ErrorMessage(err);
+    TRITONSERVER_ErrorDelete(err);
+    TRITONSERVER_MessageDelete(message);
+    return tl::unexpected(make_error(Error::Code::kInternal, msg));
+  }
+  std::string json(json_buf, json_size);
+  TRITONSERVER_MessageDelete(message);
+  return json;
+}
+
+/// Return the kind of the first instance group in a model config, e.g. "KIND_CPU", or "" if the
+/// config has none.
+std::string parse_instance_kind(const std::string & json)
+{
+  const auto group_pos = json.find("\"instance_group\"");
+  if (group_pos == std::string::npos) {
+    return "";
+  }
+  const std::string kind_key = "\"kind\":\"";
+  const auto kind_pos = json.find(kind_key, group_pos);
+  if (kind_pos == std::string::npos) {
+    return "";
+  }
+  const auto value_start = kind_pos + kind_key.size();
+  const auto value_end = json.find('"', value_start);
+  if (value_end == std::string::npos) {
+    return "";
+  }
+  return json.substr(value_start, value_end - value_start);
+}
+
 }  // namespace
 
 TritonRunner::TritonRunner(const TritonRunnerConfig & config)
@@ -300,6 +341,7 @@ expected<void> TritonRunner::init()
       TRITONSERVER_ResponseAllocatorNew(&allocator_, ResponseAlloc, ResponseRelease, nullptr));
 
   RETURN_IF_ERROR(query_model_metadata());
+  RETURN_IF_ERROR(query_instance_kind());
   return {};
 }
 
@@ -328,6 +370,23 @@ expected<void> TritonRunner::setup_model_repo()
     return tl::unexpected(
         make_error(Error::Code::kInternal,
                    "Failed to symlink model file: " + ec.message()));
+  }
+
+  // Without a config.pbtxt, Triton places the model on the GPU. Inputs and outputs are still
+  // auto-completed from the ONNX file because strict model config is disabled.
+  if (config_.use_cpu) {
+    std::ofstream config_file(model_repo_dir_ / model_name_ / "config.pbtxt");
+    config_file << "name: \"" << model_name_ << "\"\n"
+                << "platform: \"onnxruntime_onnx\"\n"
+                << "instance_group [{ kind: KIND_CPU, count: 1 }]\n";
+    config_file.close();  // Flushes, so a failed write shows up in the check below.
+    if (!config_file) {
+      return tl::unexpected(
+          make_error(Error::Code::kInternal,
+                     "Failed to write Triton model config " +
+        (model_repo_dir_ / model_name_ / "config.pbtxt").string() + ": " +
+                     std::strerror(errno)));
+    }
   }
 
   return {};
@@ -432,19 +491,11 @@ expected<void> TritonRunner::query_model_metadata()
   RETURN_TRITON_ERROR(
       TRITONSERVER_ServerModelMetadata(server_, model_name_.c_str(), -1, &metadata_msg));
 
-  const char * json_buf{nullptr};
-  size_t json_size{0};
-  TRITONSERVER_Error * err =
-    TRITONSERVER_MessageSerializeToJson(metadata_msg, &json_buf, &json_size);
-  if (err != nullptr) {
-    const std::string msg = TRITONSERVER_ErrorMessage(err);
-    TRITONSERVER_ErrorDelete(err);
-    TRITONSERVER_MessageDelete(metadata_msg);
-    return tl::unexpected(make_error(Error::Code::kInternal, msg));
+  auto json_result = message_to_json(metadata_msg);
+  if (!json_result.has_value()) {
+    return tl::unexpected(json_result.error());
   }
-
-  const std::string json(json_buf, json_size);
-  TRITONSERVER_MessageDelete(metadata_msg);
+  const std::string & json = *json_result;
 
   // Parse inputs.
   const auto inputs = parse_tensor_array(json, "inputs");
@@ -683,6 +734,25 @@ std::vector<std::string> TritonRunner::get_output_names() const {return output_n
 void TritonRunner::reset()
 {
   // Triton models are stateless, nothing to reset.
+}
+
+expected<void> TritonRunner::query_instance_kind()
+{
+  TRITONSERVER_Message * config_msg{nullptr};
+  RETURN_TRITON_ERROR(
+      TRITONSERVER_ServerModelConfig(server_, model_name_.c_str(), -1, 1, &config_msg));
+  auto json = message_to_json(config_msg);
+  if (!json.has_value()) {
+    return tl::unexpected(json.error());
+  }
+  instance_kind_ = parse_instance_kind(*json);
+  if (config_.use_cpu && instance_kind_ != "KIND_CPU") {
+    return tl::unexpected(
+        make_error(Error::Code::kInternal,
+                   "Requested a CPU instance, but Triton loaded the model as '" +
+                   instance_kind_ + "'"));
+  }
+  return {};
 }
 
 expected<void> TritonRunner::warmup()

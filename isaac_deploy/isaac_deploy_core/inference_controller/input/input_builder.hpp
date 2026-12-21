@@ -77,6 +77,10 @@ public:
     /// Get source→kind mapping for all external (non-output-dependent) inputs.
   std::unordered_map<std::string, std::string> get_source_to_kind_map() const;
 
+    /// Get mapping from source name to the config of the first term reading it (excluding
+    /// feedback). Terms sharing a source agree on its source_temporal_sampling().
+  std::unordered_map<std::string, InputTermConfig> get_source_to_config_map() const;
+
     /// Get the unique kinds of external inputs that this builder requires.
     /// Excludes output-dependent (feedback) terms.
   std::vector<std::string> get_unique_kinds() const;

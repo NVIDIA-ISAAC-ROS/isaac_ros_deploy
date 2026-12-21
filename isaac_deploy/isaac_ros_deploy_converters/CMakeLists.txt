@@ -29,9 +29,11 @@ find_package(ament_cmake_python REQUIRED)
 # Find isaac_deploy_core first - it exports LibTorch and ONNX Runtime for us.
 find_package(isaac_deploy_core REQUIRED)
 find_package(isaac_common REQUIRED)
+find_package(isaac_ros_deploy_converters_core REQUIRED)
 
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
+find_package(pluginlib REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 find_package(cuda_buffer REQUIRED)
 find_package(isaac_ros_deploy_interfaces REQUIRED)
@@ -61,6 +63,7 @@ endif()
 
 add_library(converters SHARED
   src/converters/message_to_tensor_converters.cpp
+  src/converters/reference_trajectory_sampler.cpp
 )
 target_include_directories(converters PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -74,6 +77,7 @@ ament_target_dependencies(converters
   nav_msgs
 )
 target_link_libraries(converters
+  isaac_ros_deploy_converters_core::converter_interfaces
   isaac_deploy_core::types
   ${TORCH_LIBRARIES}
 )
@@ -129,6 +133,7 @@ ament_target_dependencies(output_converters
   geometry_msgs
 )
 target_link_libraries(output_converters
+  isaac_ros_deploy_converters_core::converter_interfaces
   tensor_list_utils
   isaac_deploy_core::types
   ${TORCH_LIBRARIES}
@@ -138,6 +143,30 @@ set_target_properties(output_converters PROPERTIES
   INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib"
   BUILD_RPATH "${TORCH_INSTALL_PREFIX}/lib"
 )
+
+# =============================================================================
+# Built-in Converter Plugin
+# =============================================================================
+
+add_library(isaac_ros_deploy_converters_plugin SHARED
+  src/converters/built_in_converter_plugin.cpp
+)
+target_include_directories(isaac_ros_deploy_converters_plugin PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+)
+ament_target_dependencies(isaac_ros_deploy_converters_plugin
+  isaac_ros_tensor_msgs
+  pluginlib
+)
+target_link_libraries(isaac_ros_deploy_converters_plugin
+  converters
+  output_converters
+  tensor_list_utils
+  isaac_ros_deploy_converters_core::converter_interfaces
+)
+pluginlib_export_plugin_description_file(
+  isaac_ros_deploy_converters_core converter_plugins.xml)
 
 # =============================================================================
 # Nodes Library
@@ -165,8 +194,8 @@ ament_target_dependencies(isaac_ros_deploy_converters_lib
   std_msgs
 )
 target_link_libraries(isaac_ros_deploy_converters_lib
-  converters
-  output_converters
+  isaac_ros_deploy_converters_core::converter_interfaces
+  isaac_ros_deploy_converters_core::converter_plugin_loader
   tensor_list_utils
   isaac_deploy_core::config_parser
   isaac_deploy_core::input_builder
@@ -273,7 +302,8 @@ install(PROGRAMS
 # =============================================================================
 
 install(
-  TARGETS converters tensor_list_utils output_converters isaac_ros_deploy_converters_lib
+  TARGETS converters isaac_ros_deploy_converters_plugin tensor_list_utils output_converters
+    isaac_ros_deploy_converters_lib
   EXPORT isaac_ros_deploy_converters_targets
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
@@ -301,6 +331,8 @@ ament_export_libraries(converters)
 ament_export_targets(isaac_ros_deploy_converters_targets HAS_LIBRARY_TARGET)
 ament_export_dependencies(
   isaac_deploy_core
+  isaac_ros_deploy_converters_core
+  pluginlib
   rclcpp
   rclcpp_components
   cuda_buffer
@@ -316,11 +348,18 @@ ament_export_dependencies(
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
 
+  # isaac_ros_deploy_converter_test_plugins is a separate package (test_depend), so these tests
+  # discover its plugins through the installed ament index like any downstream plugin.
+  ament_add_gtest(test_converter_plugin_loading test/test_converter_plugin_loading.cpp)
+  target_link_libraries(test_converter_plugin_loading
+    isaac_ros_deploy_converters_core::converter_plugin_loader ${TORCH_LIBRARIES})
+  ament_target_dependencies(test_converter_plugin_loading rclcpp std_msgs)
+
   ament_add_gtest(test_message_to_tensor_converters
     test/test_message_to_tensor_converters.cpp
   )
   target_link_libraries(test_message_to_tensor_converters
-    converters
+    isaac_ros_deploy_converters_core::converter_plugin_loader
     ${TORCH_LIBRARIES}
   )
   target_include_directories(test_message_to_tensor_converters PRIVATE
@@ -335,11 +374,70 @@ if(BUILD_TESTING)
     BUILD_RPATH "${TORCH_INSTALL_PREFIX}/lib"
   )
 
+  ament_add_gtest(test_reference_trajectory
+    test/test_reference_trajectory.cpp
+  )
+  target_link_libraries(test_reference_trajectory
+    converters
+    isaac_ros_deploy_converters_core::converter_plugin_loader
+    ${TORCH_LIBRARIES}
+  )
+  target_include_directories(test_reference_trajectory PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+  ament_target_dependencies(test_reference_trajectory
+    rclcpp
+    isaac_ros_deploy_interfaces
+  )
+  set_target_properties(test_reference_trajectory PROPERTIES
+    INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib"
+    BUILD_RPATH "${TORCH_INSTALL_PREFIX}/lib"
+  )
+
+  ament_add_gtest(test_tensor_to_message_converters
+    test/test_tensor_to_message_converters.cpp
+  )
+  target_link_libraries(test_tensor_to_message_converters
+    isaac_ros_deploy_converters_core::converter_plugin_loader
+    ${TORCH_LIBRARIES}
+  )
+  target_include_directories(test_tensor_to_message_converters PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  )
+  ament_target_dependencies(test_tensor_to_message_converters
+    geometry_msgs
+  )
+  set_target_properties(test_tensor_to_message_converters PROPERTIES
+    INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib"
+    BUILD_RPATH "${TORCH_INSTALL_PREFIX}/lib"
+  )
+
+  ament_add_gtest(test_output_builder_message_type
+    test/test_output_builder_message_type.cpp
+  )
+  target_link_libraries(test_output_builder_message_type
+    isaac_ros_deploy_converters_lib
+    tensor_list_utils
+    ${TORCH_LIBRARIES}
+  )
+  target_include_directories(test_output_builder_message_type PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  )
+  ament_target_dependencies(test_output_builder_message_type
+    rclcpp
+    geometry_msgs
+    isaac_ros_tensor_msgs
+  )
+  set_target_properties(test_output_builder_message_type PROPERTIES
+    INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib"
+    BUILD_RPATH "${TORCH_INSTALL_PREFIX}/lib"
+  )
+
   ament_add_gtest(test_joint_command_trajectory_converter
     test/test_joint_command_trajectory_converter.cpp
   )
   target_link_libraries(test_joint_command_trajectory_converter
-    output_converters
+    isaac_ros_deploy_converters_core::converter_plugin_loader
     ${TORCH_LIBRARIES}
   )
   target_include_directories(test_joint_command_trajectory_converter PRIVATE
@@ -367,6 +465,7 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_input_builder_node
     rclcpp
     isaac_ros_tensor_msgs
+    std_msgs
   )
   set_target_properties(test_input_builder_node PROPERTIES
     INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib"

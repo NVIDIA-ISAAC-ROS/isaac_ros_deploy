@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -33,6 +34,17 @@ struct TensorSpec
     /// Names corresponding to every element of each dimension.
     /// E.g., for a [1, 29] joint tensor: {{""}, {"joint1", "joint2", ...}}.
   std::vector<std::vector<std::string>> names;
+};
+
+/// Sampling of a time-series tensor, as declared by LEAPP temporal metadata.
+struct TemporalSampling
+{
+    /// Axis that holds the samples.
+  std::size_t axis = 0;
+    /// Period between consecutive samples, in milliseconds.
+  double period_ms = 0.0;
+
+  bool operator==(const TemporalSampling &) const = default;
 };
 
 /// A named tensor with timestamp.

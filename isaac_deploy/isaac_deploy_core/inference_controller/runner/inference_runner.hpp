@@ -41,6 +41,9 @@ public:
     std::filesystem::path model_path;
       /// Type of runner to use (e.g., "onnx").
     std::string runner_type;
+      /// Run the model on the CPU instead of the GPU. Only the Triton runner supports this; other
+      /// runners reject it.
+    bool use_cpu{false};
   };
 
     /// Create an InferenceRunner from configuration.

@@ -17,18 +17,19 @@
 #include <torch/torch.h>
 
 #include "isaac_ros_deploy_converters/converters/tensor_to_message_converter.hpp"
+#include "isaac_ros_deploy_converters/converters/converter_plugin_loader.hpp"
 #include "isaac_ros_deploy_interfaces/msg/joint_command_trajectory.hpp"
 
 namespace
 {
 
 using isaac_ros_deploy_converters::OutputConverterRegistry;
-using isaac_ros_deploy_converters::initialize_output_converters;
+using isaac_ros_deploy_converters::load_converter_plugins;
 using isaac_ros_deploy_interfaces::msg::JointCommandTrajectory;
 
 TEST(JointCommandTrajectoryConverterTest, ShapeRank3SelectsTrajectoryConverter)
 {
-  initialize_output_converters();
+  load_converter_plugins(rclcpp::get_logger("joint_command_trajectory_converter_test"));
   auto & reg = OutputConverterRegistry::instance();
   auto conv = reg.create_for_kind("target/joint/position", {1, 30, 7});
   ASSERT_NE(conv, nullptr);
@@ -38,7 +39,7 @@ TEST(JointCommandTrajectoryConverterTest, ShapeRank3SelectsTrajectoryConverter)
 
 TEST(JointCommandTrajectoryConverterTest, ShapeRank2StillSelectsSingleStep)
 {
-  initialize_output_converters();
+  load_converter_plugins(rclcpp::get_logger("joint_command_trajectory_converter_test"));
   auto & reg = OutputConverterRegistry::instance();
   auto conv = reg.create_for_kind("target/joint/position", {1, 7});
   ASSERT_NE(conv, nullptr);
@@ -46,9 +47,22 @@ TEST(JointCommandTrajectoryConverterTest, ShapeRank2StillSelectsSingleStep)
             "isaac_ros_deploy_interfaces/msg/JointCommand");
 }
 
+TEST(JointCommandTrajectoryConverterTest, LegacyRegistrationPreservesTypedConverters)
+{
+  load_converter_plugins(rclcpp::get_logger("joint_command_trajectory_converter_test"));
+  auto reg = OutputConverterRegistry::instance();
+  reg.register_converter(
+    "target/joint/position",
+    [](const std::vector<int64_t> &) {
+      return std::shared_ptr<isaac_ros_deploy_converters::TensorToMessageConverter>{};
+    });
+
+  EXPECT_NE(reg.create_for_kind("target/joint/position", {1, 7}), nullptr);
+}
+
 TEST(JointCommandTrajectoryConverterTest, WritePopulatesFlatArrays)
 {
-  initialize_output_converters();
+  load_converter_plugins(rclcpp::get_logger("joint_command_trajectory_converter_test"));
   auto & reg = OutputConverterRegistry::instance();
   auto conv = reg.create_for_kind("target/joint/position", {1, 2, 3});
   ASSERT_NE(conv, nullptr);
@@ -74,7 +88,7 @@ TEST(JointCommandTrajectoryConverterTest, WritePopulatesFlatArrays)
 
 TEST(JointCommandTrajectoryConverterTest, MultipleConvertersShareHorizonAndNames)
 {
-  initialize_output_converters();
+  load_converter_plugins(rclcpp::get_logger("joint_command_trajectory_converter_test"));
   auto & reg = OutputConverterRegistry::instance();
   auto pos_conv = reg.create_for_kind("target/joint/position", {1, 2, 3});
   auto eff_conv = reg.create_for_kind("target/joint/effort", {1, 2, 3});
@@ -101,7 +115,7 @@ TEST(JointCommandTrajectoryConverterTest, MultipleConvertersShareHorizonAndNames
 
 TEST(JointCommandTrajectoryConverterTest, WrongRankTensorThrows)
 {
-  initialize_output_converters();
+  load_converter_plugins(rclcpp::get_logger("joint_command_trajectory_converter_test"));
   auto & reg = OutputConverterRegistry::instance();
   auto conv = reg.create_for_kind("target/joint/position", {1, 2, 3});
   ASSERT_NE(conv, nullptr);
@@ -116,7 +130,7 @@ TEST(JointCommandTrajectoryConverterTest, WrongRankTensorThrows)
 
 TEST(JointCommandTrajectoryConverterTest, MismatchedHorizonAcrossConvertersThrows)
 {
-  initialize_output_converters();
+  load_converter_plugins(rclcpp::get_logger("joint_command_trajectory_converter_test"));
   auto & reg = OutputConverterRegistry::instance();
   auto pos_conv = reg.create_for_kind("target/joint/position", {1, 2, 3});
   auto eff_conv = reg.create_for_kind("target/joint/effort", {1, 4, 3});
@@ -137,7 +151,7 @@ TEST(JointCommandTrajectoryConverterTest, MismatchedHorizonAcrossConvertersThrow
 
 TEST(JointCommandTrajectoryConverterTest, MultipleConvertersDisjointJointSubsets)
 {
-  initialize_output_converters();
+  load_converter_plugins(rclcpp::get_logger("joint_command_trajectory_converter_test"));
   auto & reg = OutputConverterRegistry::instance();
   auto left_conv = reg.create_for_kind("target/joint/position", {1, 2, 2});
   auto right_conv = reg.create_for_kind("target/joint/position", {1, 2, 3});
@@ -176,7 +190,7 @@ TEST(JointCommandTrajectoryConverterTest, MultipleConvertersDisjointJointSubsets
 
 TEST(JointCommandTrajectoryConverterTest, PartialOverlapThrows)
 {
-  initialize_output_converters();
+  load_converter_plugins(rclcpp::get_logger("joint_command_trajectory_converter_test"));
   auto & reg = OutputConverterRegistry::instance();
   auto c1 = reg.create_for_kind("target/joint/position", {1, 2, 2});
   auto c2 = reg.create_for_kind("target/joint/position", {1, 2, 2});
@@ -192,7 +206,7 @@ TEST(JointCommandTrajectoryConverterTest, PartialOverlapThrows)
 
 TEST(JointCommandTrajectoryConverterTest, SubsetScatterWriteToSeparateField)
 {
-  initialize_output_converters();
+  load_converter_plugins(rclcpp::get_logger("joint_command_trajectory_converter_test"));
   auto & reg = OutputConverterRegistry::instance();
   auto pos_conv = reg.create_for_kind("target/joint/position", {1, 2, 3});
   auto eff_conv = reg.create_for_kind("target/joint/effort", {1, 2, 2});

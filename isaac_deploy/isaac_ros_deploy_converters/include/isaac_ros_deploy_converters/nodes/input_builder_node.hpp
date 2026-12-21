@@ -113,7 +113,13 @@ private:
   /// Timer callback to collect inputs and publish TensorList.
   void timer_callback();
 
-  /// Create subscription groups based on source_to_topic mapping.
+  /// Create one subscription per topic and share its latest message across source converters.
+  ///
+  /// Data inputs, including inference feedback, use best-effort delivery and depth 1: callbacks
+  /// overwrite a latest-value latch and the timer samples it, reusing the previous value when
+  /// no new sample arrives. These inputs are streams of replaceable state, not event queues;
+  /// publishers must repeat updates so a dropped sample can be replaced by a later one.
+  /// Enable and feedback-reset event subscriptions are configured separately with reliable QoS.
   void create_subscription_groups(
     const std::unordered_map<std::string, torch::Dtype> & feedback_dtypes,
     const isaac_deploy_core::TensorDict & feedback_initial_values);

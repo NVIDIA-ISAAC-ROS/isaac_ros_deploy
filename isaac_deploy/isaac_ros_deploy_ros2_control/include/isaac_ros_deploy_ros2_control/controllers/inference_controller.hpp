@@ -18,13 +18,15 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include <controller_interface/controller_interface.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <realtime_tools/realtime_buffer.hpp>
+#include <realtime_tools/realtime_thread_safe_box.hpp>
 #include <realtime_tools/realtime_publisher.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
@@ -75,7 +77,7 @@ private:
   // Parameters.
   std::string config_path_;
   std::string model_path_;
-  int decimation_{4};
+  int decimation_{0};
   std::string command_prefix_;
   std::string command_suffix_;
   std::string joint_name_prefix_;
@@ -137,6 +139,7 @@ private:
     std::string source;  // Effective source name (defaults to kind).
     std::string kind;    // Converter kind string.
     std::vector<int64_t> shape;
+    std::optional<isaac_deploy_core::TemporalSampling> temporal_sampling;
   };
   std::vector<TopicSourceConfig> topic_source_configs_;
 
@@ -158,7 +161,21 @@ private:
     };
     std::vector<Entry> entries;
     rclcpp::GenericSubscription::SharedPtr subscription;
-    realtime_tools::RealtimeBuffer<std::shared_ptr<TopicSample>> rt_msg_buffer;
+    realtime_tools::RealtimeThreadSafeBox<std::shared_ptr<TopicSample>> rt_msg_buffer{nullptr};
+    std::shared_ptr<TopicSample> cached_sample;
+    // Non-RT ownership keeps retired samples alive so the RT thread never frees them.
+    // Serialized between the subscription callback and on_deactivate() (both non-RT).
+    std::mutex retained_samples_mutex;
+    std::vector<std::shared_ptr<TopicSample>> retained_samples;
+
+    std::shared_ptr<TopicSample> read_latest_from_rt()
+    {
+      rt_msg_buffer.try_get(
+        [this](const std::shared_ptr<TopicSample> & sample) {
+          cached_sample = sample;
+        });
+      return cached_sample;
+    }
   };
   std::vector<std::unique_ptr<TopicGroup>> topic_groups_;
 
@@ -202,7 +219,7 @@ private:
 
   // Helper methods.
   bool load_config();
-  void create_topic_subscriptions();
+  bool create_topic_subscriptions();
   bool try_activate_core();
   bool topic_inputs_are_fresh(int64_t current_time_ns) const;
   bool resolve_reference_input_indices();

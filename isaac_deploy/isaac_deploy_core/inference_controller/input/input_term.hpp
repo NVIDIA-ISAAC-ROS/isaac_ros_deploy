@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -64,9 +65,18 @@ struct InputTermConfig
   std::vector<std::vector<std::string>> element_names;
     /// For inputs that depend on outputs (e.g., last_actions), the output name to use.
   std::string output_key;
+    /// Temporal sampling of time-series inputs, such as reference trajectories.
+  std::optional<TemporalSampling> temporal_sampling;
 
     /// Create an InputTermConfig from a YAML node.
   static expected<InputTermConfig> create_from_yaml(const YAML::Node & yaml);
+
+    /// Temporal sampling the source must provide for this term. Empty unless the term is a time
+    /// series whose samples come from the source, i.e. it does not build them from history.
+  std::optional<TemporalSampling> source_temporal_sampling() const
+  {
+    return history_length > 0 ? std::nullopt : temporal_sampling;
+  }
 };
 
 /// InputTerm transforms raw input data into the format expected by the neural network.
@@ -100,6 +110,9 @@ public:
 
     /// Get the source.
   const std::string & source() const {return config_.source;}
+
+    /// Get the full term configuration.
+  const InputTermConfig & config() const {return config_;}
 
     /// Prepare the term with input specs and initial values.
     /// This computes reorder indices and pre-allocates buffers.

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -69,6 +70,18 @@ struct GraphConfig
   /// Requested graph execution frequency in Hz, when declared.
   std::optional<double> frequency_hz;
 };
+
+/// Graph execution frequency used when the config does not declare pipeline.configs.frequency.
+inline constexpr double kDefaultGraphFrequencyHz = 50.0;
+
+/// Return how many control cycles pass between graph executions. A positive requested value is
+/// used as is. Zero derives it as the control rate divided by the graph frequency, or by
+/// kDefaultGraphFrequencyHz when the config does not declare one. Fails for a negative request,
+/// or when the control rate is not a whole multiple of the graph frequency.
+expected<int> resolve_decimation(
+  int64_t requested,
+  double control_rate_hz,
+  std::optional<double> frequency_hz);
 
 /// Parse the full graph configuration from a graph-pipeline YAML config.
 ///

@@ -53,6 +53,7 @@ struct OutputConverterEntry
 ///
 /// Parameters:
 /// - config_path: Path to YAML configuration file
+/// - output_message_type.<name>: Select a registered ROS message type for an output.
 /// - output_to_topic.<name>: Override output topic.  The default is derived
 ///   from the converter's ROS message type.
 /// - input_topic: Topic name for the input TensorList (default: "output_tensors")
@@ -100,6 +101,9 @@ private:
 
   /// Publication groups organized by topic.
   std::vector<std::unique_ptr<PublicationGroup>> publication_groups_;
+
+  /// Converter selected for each configured output.
+  std::unordered_map<std::string, std::shared_ptr<TensorToMessageConverter>> output_converters_;
 
   /// Subscription for the input TensorList.
   rclcpp::Subscription<isaac_ros_tensor_msgs::msg::TensorList>::SharedPtr input_sub_;

@@ -98,7 +98,7 @@ hardware_interface::CallbackReturn TopicBasedSystemInterface::on_init(
   initial_joint_data.positions.resize(num_joints, 0.0);
   initial_joint_data.velocities.resize(num_joints, 0.0);
   initial_joint_data.efforts.resize(num_joints, 0.0);
-  joint_state_buf_.writeFromNonRT(initial_joint_data);
+  joint_state_buf_.set(initial_joint_data);
 
   // Build joint name to index mapping.
   for (size_t i = 0; i < num_joints; ++i) {
@@ -118,7 +118,7 @@ hardware_interface::CallbackReturn TopicBasedSystemInterface::on_init(
       }
     }
   }
-  joint_state_buf_.writeFromNonRT(initial_joint_data);
+  joint_state_buf_.set(initial_joint_data);
 
   // Build IMU interface name to index mapping.
   imu_name_to_index_ = {
@@ -295,6 +295,8 @@ hardware_interface::CallbackReturn TopicBasedSystemInterface::on_deactivate(
   joint_gains_pub_.reset();
   executor_.reset();
   node_.reset();
+  last_joint_stamp_ = rclcpp::Time{0, 0, RCL_ROS_TIME};
+  last_imu_stamp_ = rclcpp::Time{0, 0, RCL_ROS_TIME};
 
   RCLCPP_INFO(
     rclcpp::get_logger("TopicBasedSystemInterface"),
@@ -307,19 +309,24 @@ hardware_interface::return_type TopicBasedSystemInterface::read(
   const rclcpp::Time & time,
   const rclcpp::Duration &)
 {
-  const auto & joint_data = *joint_state_buf_.readFromRT();
-  joint_state_positions_ = joint_data.positions;
-  joint_state_velocities_ = joint_data.velocities;
-  joint_state_efforts_ = joint_data.efforts;
-  const auto joint_stamp = joint_data.stamp;
+  joint_state_buf_.try_get(
+    [&](const JointStateData & joint_data) {
+      joint_state_positions_ = joint_data.positions;
+      joint_state_velocities_ = joint_data.velocities;
+      joint_state_efforts_ = joint_data.efforts;
+      last_joint_stamp_ = joint_data.stamp;
+    });
 
-  const auto & imu_data = *imu_buf_.readFromRT();
-  imu_state_ = imu_data.values;
-  const auto imu_stamp = imu_data.stamp;
+  imu_buf_.try_get(
+    [&](const ImuData & imu_data) {
+      imu_state_ = imu_data.values;
+      last_imu_stamp_ = imu_data.stamp;
+    });
 
-  if (joint_stamp.nanoseconds() > 0 && imu_stamp.nanoseconds() > 0) {
-    const double joint_age_ms = (time - joint_stamp).seconds() * 1000.0;
-    const double imu_age_ms = (time - imu_stamp).seconds() * 1000.0;
+  if (last_joint_stamp_.nanoseconds() > 0 && last_imu_stamp_.nanoseconds() > 0) {
+    constexpr double kSecondsToMs = 1000.0;
+    const double joint_age_ms = (time - last_joint_stamp_).seconds() * kSecondsToMs;
+    const double imu_age_ms = (time - last_imu_stamp_).seconds() * kSecondsToMs;
     if (joint_age_ms > 10.0 || imu_age_ms > 10.0) {
       RCLCPP_WARN_THROTTLE(
         rclcpp::get_logger("TopicBasedSystemInterface"),
@@ -423,7 +430,7 @@ void TopicBasedSystemInterface::joint_state_callback(
     }
   }
 
-  joint_state_buf_.writeFromNonRT(data);
+  joint_state_buf_.set(data);
 }
 
 void TopicBasedSystemInterface::imu_callback(
@@ -442,7 +449,7 @@ void TopicBasedSystemInterface::imu_callback(
   data.values[8] = msg->linear_acceleration.y;
   data.values[9] = msg->linear_acceleration.z;
 
-  imu_buf_.writeFromNonRT(data);
+  imu_buf_.set(data);
 }
 
 }  // namespace hardware

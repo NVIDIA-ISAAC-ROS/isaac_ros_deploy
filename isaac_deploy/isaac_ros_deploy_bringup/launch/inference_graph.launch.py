@@ -98,6 +98,13 @@ def generate_launch_description():
                         'Sources not listed use the converter default.',
         ),
         DeclareLaunchArgument(
+            'output_message_type',
+            default_value='',
+            description='Comma-separated output_name:message_type overrides. '
+                        "E.g., 'velocity_command_output:geometry_msgs/msg/TwistStamped'. "
+                        'Outputs not listed use the converter default.',
+        ),
+        DeclareLaunchArgument(
             'output_to_topic',
             default_value='',
             description='Comma-separated output:topic overrides '
@@ -163,6 +170,10 @@ def _launch(context):
     source_message_type_params = csv_string_to_dict(
         LaunchConfiguration('source_message_type').perform(context),
         'source_message_type',
+    )
+    output_message_type_params = csv_string_to_dict(
+        LaunchConfiguration('output_message_type').perform(context),
+        'output_message_type',
     )
     output_to_topic_params = csv_string_to_dict(
         LaunchConfiguration('output_to_topic').perform(context),
@@ -256,6 +267,7 @@ def _launch(context):
         'config_path': config_path,
         'input_topic': 'output_tensors',
         **sim_time_params,
+        **output_message_type_params,
         **output_to_topic_params,
     }
 
