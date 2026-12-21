@@ -281,14 +281,18 @@ target_include_directories(triton_runner PUBLIC
   $<BUILD_INTERFACE:${BUILD_INCLUDE_DIR}>
   $<INSTALL_INTERFACE:include>
 )
-target_link_libraries(triton_runner PUBLIC
-  inference_runner_base
-  types
-  expected
-  ${TORCH_LIBRARIES}
-  tritonserver::tritonserver
-  dl
-  pthread
+target_link_libraries(triton_runner
+  PUBLIC
+    inference_runner_base
+    types
+    expected
+    ${TORCH_LIBRARIES}
+  # Triton is an implementation detail: no installed header includes it, so keeping it private
+  # lets downstream packages find_package(isaac_deploy_core) without fetching Triton.
+  PRIVATE
+    tritonserver::tritonserver
+    dl
+    pthread
 )
 set_target_properties(triton_runner PROPERTIES
   INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib;${_TRITON_LIB_DIR}"
@@ -431,7 +435,7 @@ else()
   ament_export_dependencies(yaml-cpp tl_expected nlohmann_json isaac_common)
 endif()
 
-# Export LibTorch and ONNX Runtime for downstream packages.
+# Export LibTorch for downstream packages.
 # Configure the extras file from template to the build directory
 configure_file(
   cmake/isaac_deploy_core-extras.cmake.in
@@ -505,7 +509,11 @@ if(BUILD_TESTING)
 
   # Runner tests.
   ament_add_gtest(triton_runner_test inference_controller/runner/triton_runner_test.cpp)
-  target_link_libraries(triton_runner_test triton_runner ${TORCH_LIBRARIES})
+  target_compile_definitions(triton_runner_test PRIVATE
+    ISAAC_DEPLOY_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test_data"
+    ISAAC_DEPLOY_TEST_BACKEND_DIR="${_TRITON_INC_DIR}/../backends"
+  )
+  target_link_libraries(triton_runner_test inference_runner triton_runner ${TORCH_LIBRARIES})
   set_target_properties(triton_runner_test PROPERTIES
     INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib;${_TRITON_LIB_DIR}"
     BUILD_RPATH "${TORCH_INSTALL_PREFIX}/lib;${_TRITON_LIB_DIR}"

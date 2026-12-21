@@ -1,4 +1,5 @@
 <?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 
 <!--
 SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -16,11 +17,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 -->
-
-<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>isaac_ros_deploy_converters</name>
-  <version>5.1.0</version>
+  <version>5.2.0</version>
   <description>ROS 2 message converters and node wrappers for deploying neural network policies</description>
   <maintainer email="isaac-ros-maintainers@nvidia.com">Isaac ROS Maintainers</maintainer>
   <license>Apache-2.0</license>
@@ -35,10 +34,12 @@ limitations under the License.
   <build_depend condition="$ISAAC_ROS_PLATFORM == arm64-fastos">cuda-toolkit-13-0</build_depend>
   <depend>isaac_deploy_core</depend>
   <depend>isaac_common</depend>
+  <depend>isaac_ros_deploy_converters_core</depend>
 
   <!-- ROS 2 dependencies -->
   <depend>rclcpp</depend>
   <depend>rclcpp_components</depend>
+  <depend>pluginlib</depend>
   <depend>rclpy</depend>
   <depend>cuda_buffer</depend>
   <depend>isaac_ros_deploy_interfaces</depend>
@@ -54,6 +55,10 @@ limitations under the License.
 
   <!-- Third-party -->
   <depend>yaml-cpp</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>isaac_ros_deploy_converter_test_plugins</test_depend>
+  <test_depend>python3-pytest</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

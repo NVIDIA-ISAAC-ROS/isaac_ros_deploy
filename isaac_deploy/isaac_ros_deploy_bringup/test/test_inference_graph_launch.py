@@ -19,6 +19,8 @@
 import ast
 from pathlib import Path
 
+import pytest
+
 
 BRINGUP_ROOT = Path(__file__).parents[1]
 
@@ -51,6 +53,46 @@ def test_csv_string_to_list_strips_empty_and_whitespace_entries():
     assert csv_string_to_list(' policy , critic , ') == ['policy', 'critic']
 
 
+def test_output_message_type_is_parsed_and_forwarded_to_output_builder():
+    tree = _launch_tree()
+    launch_function = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == '_launch'
+    )
+    assignments = {
+        node.targets[0].id: node.value
+        for node in ast.walk(launch_function)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+    }
+
+    parser_call = assignments['output_message_type_params']
+    assert isinstance(parser_call, ast.Call)
+    assert parser_call.func.id == 'csv_string_to_dict'
+    assert parser_call.args[1].value == 'output_message_type'
+
+    output_builder_params = assignments['output_builder_params']
+    expanded_names = {
+        value.id
+        for key, value in zip(output_builder_params.keys, output_builder_params.values)
+        if key is None and isinstance(value, ast.Name)
+    }
+    assert 'output_message_type_params' in expanded_names
+
+    declared_arguments = {
+        call.args[0].value
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == 'DeclareLaunchArgument'
+        and call.args
+        and isinstance(call.args[0], ast.Constant)
+    }
+    assert 'output_message_type' in declared_arguments
+
+
 def test_triton_cpu_models_are_forwarded_to_model_repo_creation():
     tree = _launch_tree()
 
@@ -62,3 +104,7 @@ def test_triton_cpu_models_are_forwarded_to_model_repo_creation():
         return
 
     raise AssertionError('create_triton_model_repo call not found')
+
+
+if __name__ == '__main__':
+    raise SystemExit(pytest.main([__file__]))

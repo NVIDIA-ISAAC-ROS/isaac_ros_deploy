@@ -38,6 +38,8 @@ struct TritonRunnerConfig
   /// Path to Triton backend directory. Auto-detected from TRITON_BACKEND_DIRECTORY env var if
   /// empty.
   std::filesystem::path backend_dir;
+  /// Run the model on a Triton CPU instance instead of the GPU.
+  bool use_cpu{false};
 };
 
 /// Triton Inference Server inference backend.
@@ -68,7 +70,8 @@ public:
   /// Reset internal state (no-op for Triton models).
   void reset() override;
 
-  /// Run one inference with zero-filled dummy inputs to trigger TensorRT JIT compilation.
+  /// Run one inference with zero-filled dummy inputs, so one-time setup (for example TensorRT JIT
+  /// compilation) happens before the first real inference.
   expected<void> warmup() override;
 
   /// Get the expected input shapes.
@@ -77,13 +80,17 @@ public:
   /// Get the expected output shapes.
   const std::vector<std::vector<int64_t>> & get_output_shapes() const {return output_shapes_;}
 
+  /// Get the instance kind Triton loaded the model with, for example "KIND_GPU" or "KIND_CPU".
+  const std::string & instance_kind() const {return instance_kind_;}
+
 private:
   explicit TritonRunner(const TritonRunnerConfig & config);
 
   /// Initialize the runner: set up model repo, start server, query metadata.
   expected<void> init();
 
-  /// Create a temporary model repository with the ONNX model symlinked.
+  /// Create a temporary model repository with the ONNX model symlinked, plus a config.pbtxt that
+  /// pins the model to a CPU instance when requested.
   expected<void> setup_model_repo();
 
   /// Start the embedded Triton server and wait for readiness.
@@ -91,6 +98,10 @@ private:
 
   /// Query model metadata to extract input/output names and shapes.
   expected<void> query_model_metadata();
+
+  /// Query the loaded model config for its instance kind. Fails if a CPU instance was requested
+  /// but Triton loaded the model differently.
+  expected<void> query_instance_kind();
 
   TritonRunnerConfig config_;
   std::filesystem::path model_repo_dir_;
@@ -101,6 +112,7 @@ private:
   std::vector<std::string> output_names_;
   std::vector<std::vector<int64_t>> input_shapes_;
   std::vector<std::vector<int64_t>> output_shapes_;
+  std::string instance_kind_;
 };
 
 }  // namespace isaac_deploy_core

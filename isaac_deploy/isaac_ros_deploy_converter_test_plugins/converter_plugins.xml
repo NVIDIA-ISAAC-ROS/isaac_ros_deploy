@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+<class_libraries>
+  <library path="converter_test_plugins">
+    <class
+      type="converter_test_plugins::AFloatPlugin"
+      base_class_type="isaac_ros_deploy_converters::ConverterPlugin">
+      <description>Registers test/plugin_scalar for std_msgs/msg/Float32.</description>
+    </class>
+    <class
+      type="converter_test_plugins::BDoublePlugin"
+      base_class_type="isaac_ros_deploy_converters::ConverterPlugin">
+      <description>Registers test/plugin_scalar for std_msgs/msg/Float64.</description>
+    </class>
+    <class
+      type="converter_test_plugins::CRejectedPlugin"
+      base_class_type="isaac_ros_deploy_converters::ConverterPlugin">
+      <description>Collides with test/plugin_scalar to exercise registration rollback.</description>
+    </class>
+  </library>
+  <!-- Declared without a library on disk to exercise load failures. -->
+  <library path="missing_converter_test_plugins">
+    <class
+      type="converter_test_plugins::DMissingLibraryPlugin"
+      base_class_type="isaac_ros_deploy_converters::ConverterPlugin">
+      <description>Points to a library that is never built.</description>
+    </class>
+  </library>
+</class_libraries>

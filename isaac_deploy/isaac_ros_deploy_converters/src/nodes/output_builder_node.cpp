@@ -19,12 +19,15 @@
 #include <algorithm>
 #include <cmath>
 #include <optional>
+#include <string_view>
+#include <unordered_set>
 #include "yaml-cpp/yaml.h"
 
 #include "rclcpp_components/register_node_macro.hpp"
 
 #include "isaac_deploy_core/inference_controller/config_parser.hpp"
 #include "isaac_common/tracing/nvtx_scope.hpp"
+#include "isaac_ros_deploy_converters/converters/converter_plugin_loader.hpp"
 #include "isaac_ros_deploy_converters/utils/tensor_list_utils.hpp"
 #include "isaac_ros_deploy_interfaces/msg/joint_command_trajectory.hpp"
 
@@ -49,7 +52,9 @@ std::string default_topic_for_message_type(
   if (message_type == "isaac_ros_deploy_interfaces/msg/BodyCommand") {
     return "body_commands";
   }
-  if (message_type == "geometry_msgs/msg/Twist") {
+  if (message_type == "geometry_msgs/msg/Twist" ||
+    message_type == "geometry_msgs/msg/TwistStamped")
+  {
     return "cmd_vel";
   }
   // Unknown type: fall back to the output name so unrecognised converters
@@ -62,7 +67,7 @@ std::string default_topic_for_message_type(
 OutputBuilderNode::OutputBuilderNode(const rclcpp::NodeOptions & options)
 : Node("output_builder_node", options)
 {
-  initialize_output_converters();
+  load_converter_plugins(get_logger(), "isaac_ros_deploy_converters::BuiltInConverterPlugin");
 
   declare_parameter<std::string>("config_path", "");
   declare_parameter<std::string>("input_topic", "output_tensors");
@@ -97,6 +102,39 @@ void OutputBuilderNode::configure()
       "Failed to merge graph config: " + sections_result.error().message);
   }
 
+  std::unordered_set<std::string> configured_output_names;
+  std::unordered_set<std::string> outputs_without_metadata;
+  for (const auto & output_yaml : sections_result->outputs) {
+    if (!output_yaml["name"].IsDefined()) {
+      throw std::runtime_error("Output entry is missing required 'name'");
+    }
+    configured_output_names.insert(output_yaml["name"].as<std::string>());
+    if (!output_yaml["kind"].IsDefined() || !output_yaml["shape"].IsDefined()) {
+      outputs_without_metadata.insert(output_yaml["name"].as<std::string>());
+    }
+  }
+
+  constexpr std::string_view message_type_prefix = "output_message_type.";
+  const auto & parameter_overrides =
+    get_node_parameters_interface()->get_parameter_overrides();
+  for (const auto & [parameter_name, value] : parameter_overrides) {
+    (void)value;
+    if (parameter_name.rfind(message_type_prefix, 0) != 0) {
+      continue;
+    }
+    const auto output_name = parameter_name.substr(message_type_prefix.size());
+    if (!configured_output_names.contains(output_name)) {
+      throw std::runtime_error(
+              "Parameter '" + parameter_name + "' refers to unknown output '" + output_name +
+              "'");
+    }
+    if (outputs_without_metadata.contains(output_name)) {
+      throw std::runtime_error(
+              "Parameter '" + parameter_name + "' requires kind and shape on output '" +
+              output_name + "'");
+    }
+  }
+
   // Filter outputs to only those that have registered output converters
   // (i.e., dangling outputs that produce typed ROS messages). State/feedback
   // outputs are ignored.
@@ -111,13 +149,25 @@ void OutputBuilderNode::configure()
       continue;
     }
     const auto shape = output_yaml["shape"].as<std::vector<int64_t>>();
-    if (registry.create_for_kind(kind, shape)) {
+    const auto output_name = output_yaml["name"].as<std::string>();
+    const std::string message_type_param = "output_message_type." + output_name;
+    declare_parameter<std::string>(message_type_param, "");
+    const auto message_type = get_parameter(message_type_param).as_string();
+    if (auto converter = registry.create_for_kind(kind, shape, message_type)) {
       filtered_outputs.push_back(output_yaml);
+      output_converters_.emplace(output_name, std::move(converter));
+    } else if (!message_type.empty()) {
+      throw std::runtime_error(
+              "Output '" + output_name + "' (kind: " + kind +
+              ") has no registered converter for explicitly requested message type '" +
+              message_type + "'");
     } else {
       RCLCPP_WARN(
         get_logger(),
-        "Output '%s' (kind: %s) has no registered converter for shape rank %zu, skipping",
-        output_yaml["name"].as<std::string>().c_str(), kind.c_str(), shape.size());
+        "Output '%s' (kind: %s) has no registered converter for message type '%s' "
+        "and shape rank %zu, skipping",
+        output_name.c_str(), kind.c_str(),
+        message_type.empty() ? "<default>" : message_type.c_str(), shape.size());
     }
   }
   sections_result->outputs = filtered_outputs;
@@ -194,10 +244,8 @@ void OutputBuilderNode::configure()
 
 void OutputBuilderNode::create_publication_groups()
 {
-  auto & registry = OutputConverterRegistry::instance();
   auto output_to_kind = output_builder_->get_output_to_kind_map();
   auto output_names = output_builder_->get_output_names();
-  auto output_shapes = output_builder_->get_output_shapes();
 
   // For each output, create a converter and resolve its topic.
   // Group by topic (validate message_type consistency within group).
@@ -206,15 +254,7 @@ void OutputBuilderNode::create_publication_groups()
   for (size_t i = 0; i < output_names.size(); ++i) {
     const auto & name = output_names[i];
     const auto & kind = output_to_kind[name];
-    const auto & shape = output_shapes[i];
-
-    auto converter = registry.create_for_kind(kind, shape);
-    if (!converter) {
-      RCLCPP_WARN(
-        get_logger(), "No converter for kind '%s', skipping output '%s'",
-        kind.c_str(), name.c_str());
-      continue;
-    }
+    const auto & converter = output_converters_.at(name);
 
     const auto temporal_axis = output_builder_->get_temporal_axis(name);
     if (temporal_axis.has_value() && converter->get_message_type() !=
@@ -243,12 +283,11 @@ void OutputBuilderNode::create_publication_groups()
     } else {
       // Validate message type consistency.
       if (it->second->message_type != converter->get_message_type()) {
-        RCLCPP_ERROR(
-          get_logger(),
-          "Message type conflict for topic '%s': '%s' vs '%s' (output '%s', kind '%s')",
-          topic.c_str(), it->second->message_type.c_str(),
-          converter->get_message_type().c_str(), name.c_str(), kind.c_str());
-        continue;
+        throw std::runtime_error(
+                "Message type conflict for topic '" + topic + "': '" +
+                it->second->message_type + "' vs '" + converter->get_message_type() +
+                "' (output '" + name + "', kind '" + kind + "'). Set output_to_topic." + name +
+                " to route it to a distinct topic");
       }
       it->second->converters.push_back({name, converter});
     }

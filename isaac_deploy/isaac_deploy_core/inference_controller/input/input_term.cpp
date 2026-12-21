@@ -77,6 +77,14 @@ expected<InputTermConfig> InputTermConfig::create_from_yaml(const YAML::Node & y
   }
   config.element_names = std::move(*element_names);
 
+    // Time-series inputs declare their sampling through LEAPP temporal metadata. Incomplete or
+    // invalid temporal metadata is ignored, so inputs that do not sample in time still load.
+  auto metadata = parse_term_metadata(yaml, config.shape, "InputTermConfig");
+  if (metadata.has_value() && metadata->temporal_axis.has_value()) {
+    config.temporal_sampling =
+      TemporalSampling{*metadata->temporal_axis, *metadata->temporal_period_ms};
+  }
+
   return config;
 }
 
@@ -97,6 +105,15 @@ expected<InputTerm> InputTerm::create(const InputTermConfig & config)
         make_error(
           Error::Code::kInvalidArgument,
           "InputTerm shape cannot be empty"));
+  }
+
+  if (config.temporal_sampling.has_value() &&
+    config.temporal_sampling->axis >= config.shape.size())
+  {
+    return tl::unexpected(
+        make_error(
+          Error::Code::kInvalidArgument,
+          "InputTerm '" + config.name + "': temporal axis is out of range of its shape"));
   }
 
   InputTermConfig cfg = config;

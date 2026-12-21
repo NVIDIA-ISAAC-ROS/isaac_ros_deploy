@@ -32,9 +32,9 @@ namespace isaac_ros_deploy_converters
 
 /// Converter that extracts a single named tensor from a TensorList message.
 ///
-/// Used for feedback inputs (e.g., last_actions). Parameterized by tensor name,
-/// not registered in the registry -- created directly by InputBuilderNode for each
-/// feedback source from InputBuilder::get_feedback_input_names().
+/// Parameterized by tensor name. The built-in plugin registers it for tensor
+/// inputs. InputBuilderNode also creates it directly for feedback sources from
+/// InputBuilder::get_feedback_input_names().
 class TensorListConverter : public MessageToTensorConverter
 {
 public:

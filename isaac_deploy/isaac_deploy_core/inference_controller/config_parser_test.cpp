@@ -623,4 +623,33 @@ TEST(ConfigParserTest, ParseGraphConfigMultiModel) {
     (std::vector<std::string> {"model_b/bi1"}));
 }
 
+TEST(ConfigParserTest, DecimationFromDeclaredFrequency) {
+  const auto decimation = resolve_decimation(0, 200.0, 25.0);
+  ASSERT_TRUE(decimation.has_value()) << decimation.error().message;
+  EXPECT_EQ(*decimation, 8);
+}
+
+TEST(ConfigParserTest, DecimationFallsBackToDefaultFrequency) {
+  const auto decimation = resolve_decimation(0, 200.0, std::nullopt);
+  ASSERT_TRUE(decimation.has_value()) << decimation.error().message;
+  EXPECT_EQ(*decimation, 4);
+}
+
+TEST(ConfigParserTest, ExplicitDecimationWins) {
+  // 125 Hz is not a whole multiple of 50 Hz, but an explicit value skips the derivation.
+  const auto decimation = resolve_decimation(3, 125.0, std::nullopt);
+  ASSERT_TRUE(decimation.has_value()) << decimation.error().message;
+  EXPECT_EQ(*decimation, 3);
+}
+
+TEST(ConfigParserTest, DecimationRejectsInvalidValues) {
+  // Negative request.
+  EXPECT_FALSE(resolve_decimation(-1, 200.0, std::nullopt).has_value());
+  // 200 Hz / 60 Hz is 3.33 cycles, and 30 Hz / 50 Hz is less than one cycle.
+  EXPECT_FALSE(resolve_decimation(0, 200.0, 60.0).has_value());
+  EXPECT_FALSE(resolve_decimation(0, 30.0, std::nullopt).has_value());
+  // 200 Hz / 5e-8 Hz is a whole number of cycles, but does not fit in an int.
+  EXPECT_FALSE(resolve_decimation(0, 200.0, 5e-8).has_value());
+}
+
 }  // namespace isaac_deploy_core

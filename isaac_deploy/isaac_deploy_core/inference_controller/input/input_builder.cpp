@@ -116,6 +116,31 @@ expected<InputBuilder> InputBuilder::create(const Config & config)
     terms.push_back(std::move(*term_result));
   }
 
+    // Terms that share a source share one converter, which provides one set of temporal samples.
+    // The terms may select different elements from it or build history from it, but terms that
+    // take their samples from the source must agree on how many and how far apart.
+  const auto source_samples = [](const InputTermConfig & config) {
+      const auto sampling = config.source_temporal_sampling();
+      const int64_t count = sampling.has_value() ? config.shape[sampling->axis] : 1;
+      return std::make_pair(sampling, count);
+    };
+  for (std::size_t i = 0; i < terms.size(); ++i) {
+    for (std::size_t j = i + 1; j < terms.size(); ++j) {
+      const auto & a = terms[i].config();
+      const auto & b = terms[j].config();
+      if (a.source != b.source || terms[i].depends_on_output() || terms[j].depends_on_output()) {
+        continue;
+      }
+      if (source_samples(a) != source_samples(b)) {
+        return tl::unexpected(
+            make_error(
+              Error::Code::kInvalidArgument,
+              "Input terms '" + a.name + "' and '" + b.name + "' share source '" + a.source +
+              "' but declare different temporal sampling"));
+      }
+    }
+  }
+
   return InputBuilder(std::move(terms));
 }
 
@@ -225,6 +250,17 @@ std::unordered_map<std::string, std::string> InputBuilder::get_source_to_kind_ma
       continue;
     }
     result[term.source()] = term.kind();
+  }
+  return result;
+}
+
+std::unordered_map<std::string, InputTermConfig> InputBuilder::get_source_to_config_map() const
+{
+  std::unordered_map<std::string, InputTermConfig> result;
+  for (const auto & term : terms_) {
+    if (!term.depends_on_output()) {
+      result.emplace(term.source(), term.config());
+    }
   }
   return result;
 }

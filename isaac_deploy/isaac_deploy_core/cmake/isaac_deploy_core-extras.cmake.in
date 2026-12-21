@@ -1,5 +1,6 @@
 # isaac_deploy_core CMake extras
-# Exports LibTorch and Triton paths for downstream packages.
+# Exports LibTorch paths for downstream packages. Triton is linked privately by
+# triton_runner, so consumers do not need to discover or fetch it.
 
 # Find Torch package (discover cmake path from pip-installed torch)
 execute_process(
@@ -13,33 +14,3 @@ if(_torch_result EQUAL 0 AND _TORCH_CMAKE_PREFIX_PATH)
   list(APPEND CMAKE_PREFIX_PATH "${_TORCH_CMAKE_PREFIX_PATH}")
 endif()
 find_package(Torch REQUIRED)
-
-# Re-create the tritonserver::tritonserver imported target for downstream
-# packages.  The triton_runner library links against this target, so it must
-# exist when consumers call find_package(isaac_deploy_core).
-if(NOT TARGET tritonserver::tritonserver)
-  find_path(
-    _TRITON_INC_DIR
-    NAMES triton/core/tritonserver.h
-    PATHS /opt/tritonserver/include
-    NO_DEFAULT_PATH
-  )
-  find_library(
-    _TRITONSERVER_SO
-    NAMES tritonserver
-    PATHS /opt/tritonserver/lib /opt/tritonserver/lib64
-    NO_DEFAULT_PATH
-  )
-  if(NOT _TRITON_INC_DIR OR NOT _TRITONSERVER_SO)
-    message(
-      FATAL_ERROR
-      "The triton-server Debian dependency is not installed under /opt/tritonserver"
-    )
-  endif()
-
-  add_library(tritonserver::tritonserver SHARED IMPORTED)
-  set_target_properties(tritonserver::tritonserver PROPERTIES
-    IMPORTED_LOCATION "${_TRITONSERVER_SO}"
-    INTERFACE_INCLUDE_DIRECTORIES "${_TRITON_INC_DIR}"
-  )
-endif()

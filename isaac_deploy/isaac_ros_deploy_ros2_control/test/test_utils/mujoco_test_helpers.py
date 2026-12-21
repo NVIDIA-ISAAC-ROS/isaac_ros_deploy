@@ -78,9 +78,18 @@ def wait_for_controllers(
 
     node.get_logger().info("Waiting for controllers to be active...")
     start = time.time()
+    next_poll = time.monotonic()
 
     while time.time() - start < timeout_s:
         rclpy.spin_once(node, timeout_sec=0.1)
+
+        # A ready /clock callback makes spin_once return immediately. Bound the
+        # service polling rate independently so readiness checks do not flood
+        # ListControllers while the spawner is using the same service.
+        now = time.monotonic()
+        if now < next_poll:
+            continue
+        next_poll = now + 0.1
 
         if not client.service_is_ready():
             continue

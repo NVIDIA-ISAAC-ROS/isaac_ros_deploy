@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>isaac_ros_deploy_isaac_sim_extension</name>
-  <version>5.1.0</version>
+  <version>5.2.0</version>
   <description>
     Kit extension that builds an ArticulationActuators view from the
     NewtonActuator prims baked into the robot's USD, plus a live
@@ -13,7 +13,6 @@
 
   <exec_depend>rclpy</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
-  <exec_depend>std_srvs</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

@@ -23,6 +23,7 @@
 #include "rclcpp/serialization.hpp"
 
 #include "isaac_ros_deploy_converters/converters/message_to_tensor_converter.hpp"
+#include "isaac_ros_deploy_converters/converters/converter_plugin_loader.hpp"
 
 namespace isaac_ros_deploy_converters
 {
@@ -32,7 +33,7 @@ class MessageToTensorConverterTest : public ::testing::Test
 protected:
   void SetUp() override
   {
-    initialize_input_converters();
+    load_converter_plugins(rclcpp::get_logger("message_to_tensor_converter_test"));
   }
 };
 
@@ -44,6 +45,17 @@ TEST_F(MessageToTensorConverterTest, DefaultConverterForVelocityCommandIsTwist)
   const auto converter = registry.create_for_kind("command/body/velocity");
   ASSERT_NE(converter, nullptr);
   EXPECT_EQ(converter->get_message_type(), "geometry_msgs/msg/Twist");
+}
+
+TEST_F(MessageToTensorConverterTest, DuplicateKindAndMessageTypeIsRejected)
+{
+  auto & registry = MessageToTensorConverterRegistry::instance();
+  EXPECT_THROW(registry.register_converter(
+    "command/body/velocity", "geometry_msgs/msg/Twist",
+      [](const std::string &) {return std::shared_ptr<MessageToTensorConverter>{};}),
+    std::invalid_argument);
+
+  EXPECT_NE(registry.create_for_kind("command/body/velocity"), nullptr);
 }
 
 TEST_F(MessageToTensorConverterTest, ExplicitTwistStampedSelection)

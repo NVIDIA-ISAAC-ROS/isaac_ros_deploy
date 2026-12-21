@@ -225,6 +225,92 @@ TEST(InputBuilderTest, SourceBasedRouting) {
     EXPECT_TRUE(torch::allclose(outputs["right_img"], torch::tensor({{4.0f, 5.0f, 6.0f}})));
 }
 
+TEST(InputBuilderTest, RejectsSharedSourceWithDifferentTemporalSampling) {
+    // One converter serves both terms, so it cannot provide one sample and four samples at once.
+    InputBuilder::Config config {
+    .terms = {
+      {.name = "reference_now", .kind = "command/joint/position", .shape = {1, 2}},
+      {.name = "reference_future", .kind = "command/joint/position", .shape = {1, 4, 2},
+        .temporal_sampling = TemporalSampling{.axis = 1, .period_ms = 20.0}},
+    }
+    };
+    EXPECT_FALSE(InputBuilder::create(config).has_value());
+
+    config.terms[0].shape = {1, 4, 2};
+    config.terms[0].temporal_sampling = TemporalSampling{.axis = 1, .period_ms = 40.0};
+    EXPECT_FALSE(InputBuilder::create(config).has_value());
+
+    config.terms[0].shape = {1, 3, 2};
+    config.terms[0].temporal_sampling = TemporalSampling{.axis = 1, .period_ms = 20.0};
+    EXPECT_FALSE(InputBuilder::create(config).has_value());
+
+    config.terms[0].shape = {1, 4, 2};
+    EXPECT_TRUE(InputBuilder::create(config).has_value());
+}
+
+TEST(InputBuilderTest, RejectsTemporalAxisOutsideShape) {
+    InputBuilder::Config config {
+    .terms = {
+      {.name = "reference", .kind = "command/joint/position", .shape = {1, 2},
+        .temporal_sampling = TemporalSampling{.axis = 2, .period_ms = 20.0}},
+    }
+    };
+    EXPECT_FALSE(InputBuilder::create(config).has_value());
+}
+
+TEST(InputBuilderTest, SharedTemporalSourceServesDifferentElementSubsets) {
+    // Both terms need the same three samples; each selects its own joints from them.
+    const TemporalSampling sampling{.axis = 1, .period_ms = 20.0};
+    InputBuilder::Config config {
+    .terms = {
+      {.name = "both_joints", .kind = "command/joint/position", .source = "reference",
+        .shape = {1, 3, 2}, .element_names = {{}, {}, {"a", "b"}},
+        .temporal_sampling = sampling},
+      {.name = "joint_b", .kind = "command/joint/position", .source = "reference",
+        .shape = {1, 3, 1}, .element_names = {{}, {}, {"b"}}, .temporal_sampling = sampling},
+    }
+    };
+    auto builder_result = InputBuilder::create(config);
+    ASSERT_TRUE(builder_result.has_value());
+    auto & builder = *builder_result;
+
+    const auto reference = torch::tensor({{{1.0f, 2.0f}, {3.0f, 4.0f}, {5.0f, 6.0f}}});
+    std::vector<NamedTensor> inputs = {{.name = "reference", .tensor = reference}};
+    std::vector<TensorSpec> specs = {{.names = {{}, {}, {"a", "b"}}}};
+    ASSERT_TRUE(builder.activate(inputs, specs).has_value());
+
+    TensorDict outputs;
+    ASSERT_TRUE(builder.advance(inputs, outputs).has_value());
+    EXPECT_TRUE(torch::equal(outputs["both_joints"], reference));
+    EXPECT_TRUE(torch::equal(outputs["joint_b"], torch::tensor({{{2.0f}, {4.0f}, {6.0f}}})));
+}
+
+TEST(InputBuilderTest, SharedSourceServesCurrentAndHistoryTerms) {
+    // The history term builds its time axis itself, so its temporal metadata does not ask the
+    // source for several samples.
+    InputBuilder::Config config {
+    .terms = {
+      {.name = "joint_pos", .kind = "state/joint/position", .shape = {1, 2}},
+      {.name = "joint_pos_history", .kind = "state/joint/position", .shape = {1, 3, 2},
+        .history_length = 3, .temporal_sampling = TemporalSampling{.axis = 1, .period_ms = 20.0}},
+    }
+    };
+    auto builder_result = InputBuilder::create(config);
+    ASSERT_TRUE(builder_result.has_value());
+    auto & builder = *builder_result;
+
+    std::vector<NamedTensor> inputs = {
+    {.name = "state/joint/position", .tensor = torch::tensor({{1.0f, 2.0f}})},
+    };
+    std::vector<TensorSpec> specs = {{}};
+    ASSERT_TRUE(builder.activate(inputs, specs).has_value());
+
+    TensorDict outputs;
+    ASSERT_TRUE(builder.advance(inputs, outputs).has_value());
+    EXPECT_TRUE(torch::equal(outputs["joint_pos"], torch::tensor({{1.0f, 2.0f}})));
+    EXPECT_EQ(outputs["joint_pos_history"].sizes(), std::vector<int64_t>({1, 3, 2}));
+}
+
 TEST(InputBuilderTest, CreateFromYamlPreservesExplicitSource) {
     auto yaml =
     YAML::Load(

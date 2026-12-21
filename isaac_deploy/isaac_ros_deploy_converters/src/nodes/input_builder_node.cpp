@@ -28,6 +28,7 @@
 #include "isaac_deploy_core/inference_controller/config_parser.hpp"
 #include "isaac_common/tracing/nvtx_scope.hpp"
 #include "isaac_deploy_core/inference_controller/safetensors_loader.hpp"
+#include "isaac_ros_deploy_converters/converters/converter_plugin_loader.hpp"
 #include "isaac_ros_deploy_converters/converters/message_to_tensor_converter_nodes.hpp"
 #include "isaac_ros_deploy_converters/utils/tensor_list_utils.hpp"
 
@@ -54,12 +55,7 @@ torch::Dtype parse_torch_dtype(const std::string & dtype_str)
 InputBuilderNode::InputBuilderNode(const rclcpp::NodeOptions & options)
 : Node("input_builder_node", options)
 {
-  initialize_input_converters();
-  MessageToTensorConverterRegistry::instance().register_converter(
-    "tensor", "isaac_ros_tensor_msgs/msg/TensorList",
-    [](const std::string & source) {
-      return std::make_shared<TensorListConverter>(source);
-    });
+  load_converter_plugins(get_logger(), "isaac_ros_deploy_converters::BuiltInConverterPlugin");
 
   declare_parameter<std::string>("config_path", "");
   declare_parameter<double>("publish_rate", 0.0);
@@ -101,7 +97,8 @@ void InputBuilderNode::configure()
   const bool use_graph_frequency =
     use_automatic_cadence && graph_result->frequency_hz.has_value();
   if (use_automatic_cadence) {
-    publish_rate_ = graph_result->frequency_hz.value_or(50.0);
+    publish_rate_ =
+      graph_result->frequency_hz.value_or(isaac_deploy_core::kDefaultGraphFrequencyHz);
   }
 
   auto model_config_result = isaac_deploy_core::merge_graph_to_model_config(*graph_result, config);
@@ -253,7 +250,7 @@ void InputBuilderNode::create_subscription_groups(
   const std::unordered_map<std::string, torch::Dtype> & feedback_dtypes,
   const isaac_deploy_core::TensorDict & feedback_initial_values)
 {
-  const auto source_to_kind = input_builder_->get_source_to_kind_map();
+  const auto source_to_config = input_builder_->get_source_to_config_map();
   auto & registry = MessageToTensorConverterRegistry::instance();
 
   // Helper: resolve the ROS topic for a given source name via parameter.
@@ -302,8 +299,8 @@ void InputBuilderNode::create_subscription_groups(
   // Inputs with no declared kind (e.g. dangling tensor inputs in clean leapp
   // exports such as the diffusion-policy initial_noise seed) fall back to the
   // raw 'tensor' kind, which subscribes to a TensorList topic.
-  for (const auto & [source, raw_kind] : source_to_kind) {
-    const std::string kind = raw_kind.empty() ? "tensor" : raw_kind;
+  for (const auto & [source, config] : source_to_config) {
+    const std::string kind = config.kind.empty() ? "tensor" : config.kind;
     const auto message_type = resolve_message_type(source);
     auto converter = registry.create_for_kind(kind, source, message_type);
     if (!converter) {
@@ -311,6 +308,12 @@ void InputBuilderNode::create_subscription_groups(
         get_logger(), "No converter found for kind '%s' (source '%s'), skipping",
         kind.c_str(), source.c_str());
       continue;
+    }
+    try {
+      converter->configure({config.shape, config.source_temporal_sampling()});
+    } catch (const std::exception & error) {
+      throw std::runtime_error(
+              "InputBuilderNode: cannot convert input '" + source + "': " + error.what());
     }
     add_to_group(source, resolve_topic(source), converter);
   }
@@ -355,8 +358,11 @@ void InputBuilderNode::create_subscription_groups(
     group->mark_received = "in:" + topic + ":received";
     group->mark_latch_age = "in:" + topic + ":latch_age_ns";
 
+    // Every group latches only its latest message for timer sampling, including feedback.
+    // Depth 1 avoids unread backlogs. Repeated state updates tolerate loss, so best effort
+    // avoids requesting retransmission of samples the consumer no longer needs.
     group->subscription = create_generic_subscription(
-      topic, group->message_type, rclcpp::QoS(1), callback);
+      topic, group->message_type, rclcpp::QoS(1).best_effort(), callback);
 
     std::string names_str;
     for (const auto & entry : group->converters) {
@@ -422,7 +428,7 @@ void InputBuilderNode::timer_callback()
     // unwinds the executor and takes the node down, so drop the cycle instead.
     try {
       for (const auto & entry : group->converters) {
-        all_converted[entry.source] = entry.converter->convert(msg);
+        all_converted[entry.source] = entry.converter->convert_at(msg, current_stamp);
       }
     } catch (const std::exception & exc) {
       RCLCPP_ERROR_THROTTLE(

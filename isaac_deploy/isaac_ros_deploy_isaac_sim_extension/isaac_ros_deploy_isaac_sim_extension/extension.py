@@ -18,9 +18,8 @@
 Kit extension entry point for the actuator bridge.
 
 On stage open, builds an ``ArticulationActuators`` view from the
-``NewtonActuator`` prims baked into the robot USD, instantiates the
-virtual gantry, and wires the rclpy node (gain injection +
-gantry-toggle service), all driven by Kit lifecycle hooks. Kit is
+``NewtonActuator`` prims baked into the robot USD and wires the rclpy
+node for gain injection, all driven by Kit lifecycle hooks. Kit is
 already running by the time ``on_startup`` fires, so this module skips
 ``SimulationApp`` creation and the main loop, registering a Kit update
 event for the rclpy spin instead.
@@ -106,7 +105,6 @@ class IsaacsimActuatorBridgeExtension(_IExtBase):
         ns = '/exts/isaac_ros_deploy_isaac_sim_extension'
         usd_path = settings.get(f'{ns}/usd') or ''
         robot_path = settings.get(f'{ns}/robot_path') or ''
-        gantry_enabled = bool(settings.get(f'{ns}/gantry_enabled'))
         physics_hz = float(settings.get(f'{ns}/physics_hz') or 0.0)
 
         if not usd_path:
@@ -150,8 +148,7 @@ class IsaacsimActuatorBridgeExtension(_IExtBase):
 
         carb.log_info(
             f'[isaac_ros_deploy_isaac_sim_extension] deferred setup '
-            f'usd={usd_path!r} robot_path={robot_path!r} '
-            f'gantry_enabled={gantry_enabled}',
+            f'usd={usd_path!r} robot_path={robot_path!r}',
         )
 
         # A bare robot USD has no floor or lights; add sensible defaults so the
@@ -214,15 +211,7 @@ class IsaacsimActuatorBridgeExtension(_IExtBase):
                 'the robot will receive no actuator torque and collapse. ',
             )
 
-        # Virtual gantry, created disabled; enabled below per the
-        # gantry_enabled setting, or later via the service / G hotkey.
-        from isaac_ros_deploy_isaac_sim_extension.gantry import (
-            VirtualGantry,
-            VirtualGantryConfig,
-        )
-        gantry = VirtualGantry(articulation, VirtualGantryConfig(enabled=False))
-
-        # rclpy node for the GainInjector subscription + gantry-enable service.
+        # rclpy node for the GainInjector subscription.
         # Created before the pre-step callback below so the callback's closure
         # over rclpy / rclpy_node is always bound, even if a physics tick fires
         # during setup.
@@ -231,21 +220,16 @@ class IsaacsimActuatorBridgeExtension(_IExtBase):
             rclpy.init(args=None)
         rclpy_node = rclpy.create_node('isaacsim_launcher')
 
-        # Register the rope step on the SimulationManager pre-physics bus.
-        def _gantry_pre_step(step_dt: float, _context: Any = None) -> None:
+        # Process gain messages before each physics step so the actuators see
+        # updates at physics rate even when Kit renders at a lower frequency.
+        def _on_physics_pre_step(_step_dt: float, _context: Any = None) -> None:
             try:
                 rclpy.spin_once(rclpy_node, timeout_sec=0.0)
             except Exception:  # noqa: BLE001
                 pass
-            try:
-                gantry.step(float(step_dt))
-            except Exception as exc:  # noqa: BLE001
-                carb.log_warn(
-                    f'[isaac_ros_deploy_isaac_sim_extension] gantry.step error: {exc!r}',
-                )
 
-        gantry_cb_id = SimulationManager.register_callback(
-            _gantry_pre_step, event=SimulationEvent.PHYSICS_PRE_STEP,
+        rclpy_cb_id = SimulationManager.register_callback(
+            _on_physics_pre_step, event=SimulationEvent.PHYSICS_PRE_STEP,
         )
 
         # Pair each actuator with its joint name for the GainInjector.
@@ -262,61 +246,6 @@ class IsaacsimActuatorBridgeExtension(_IExtBase):
             f'[isaac_ros_deploy_isaac_sim_extension] gain injector subscribed to '
             f'{gain_injector.topic}',
         )
-
-        from std_srvs.srv import SetBool
-
-        def _on_set_gantry(req: Any, resp: Any) -> Any:
-            if req.data:
-                gantry.enable()
-            else:
-                gantry.disable()
-            resp.success = True
-            resp.message = 'enabled' if req.data else 'disabled'
-            return resp
-
-        rclpy_node.create_service(
-            SetBool, '/launcher/gantry/set_enabled', _on_set_gantry,
-        )
-
-        # Timeline STOP - re-enable the gantry so the next Play starts ready.
-        import omni.timeline
-        timeline = omni.timeline.get_timeline_interface()
-        _timeline_event_sub = None
-        try:
-            stop_type = int(omni.timeline.TimelineEventType.STOP)
-
-            def _on_timeline_event(event: Any) -> None:
-                if int(event.type) != stop_type:
-                    return
-                try:
-                    t_now = float(timeline.get_current_time())
-                except Exception:  # noqa: BLE001
-                    t_now = 0.0
-                if t_now > 1e-6:
-                    return
-                try:
-                    gantry.enable()
-                except Exception as exc:  # noqa: BLE001
-                    carb.log_warn(
-                        f'[virtual-gantry] re-enable on Stop failed: {exc!r}',
-                    )
-
-            _timeline_event_sub = (
-                timeline.get_timeline_event_stream()
-                .create_subscription_to_pop(_on_timeline_event)
-            )
-        except Exception as exc:  # noqa: BLE001
-            carb.log_warn(
-                f'[isaac_ros_deploy_isaac_sim_extension] timeline-event sub failed '
-                f'({exc!r}); Stop will not auto-re-enable gantry',
-            )
-
-        # Carb keyboard hotkeys (G / [ / ]).
-        _gantry_hotkey_sub = gantry.setup_hotkeys()
-
-        # Enable gantry if requested.
-        if gantry_enabled:
-            gantry.enable()
 
         # Kit update event - replaces the launcher's main loop. Drives
         # the rclpy spin once per Kit tick (~60 Hz).
@@ -340,10 +269,7 @@ class IsaacsimActuatorBridgeExtension(_IExtBase):
 
         # Stash everything for on_shutdown teardown.
         self._state = {
-            'gantry': gantry,
-            'gantry_cb_id': gantry_cb_id,
-            'timeline_event_sub': _timeline_event_sub,
-            'hotkey_sub': _gantry_hotkey_sub,
+            'rclpy_cb_id': rclpy_cb_id,
             'rclpy_node': rclpy_node,
             'update_sub': update_sub,
             'actuated_keepalive': actuated,
@@ -471,30 +397,10 @@ class IsaacsimActuatorBridgeExtension(_IExtBase):
         self._state = {}
 
         try:
-            cb_id = state.get('gantry_cb_id')
+            cb_id = state.get('rclpy_cb_id')
             if cb_id is not None:
                 from isaacsim.core.simulation_manager import SimulationManager
                 SimulationManager.deregister_callback(cb_id)
-        except Exception:  # noqa: BLE001
-            pass
-
-        try:
-            tl_sub = state.get('timeline_event_sub')
-            if tl_sub is not None:
-                tl_sub.unsubscribe()
-        except Exception:  # noqa: BLE001
-            pass
-
-        try:
-            hk_sub = state.get('hotkey_sub')
-            if hk_sub is not None:
-                import carb.input  # type: ignore[import-not-found]
-                import omni.appwindow  # type: ignore[import-not-found]
-                input_iface = carb.input.acquire_input_interface()
-                keyboard = (
-                    omni.appwindow.get_default_app_window().get_keyboard()
-                )
-                input_iface.unsubscribe_to_keyboard_events(keyboard, hk_sub)
         except Exception:  # noqa: BLE001
             pass
 

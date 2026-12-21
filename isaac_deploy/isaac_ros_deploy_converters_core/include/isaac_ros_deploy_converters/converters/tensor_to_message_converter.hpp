@@ -18,6 +18,7 @@
 
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -108,39 +109,96 @@ using OutputConverterFactory =
 class OutputConverterRegistry
 {
 public:
-  static OutputConverterRegistry & instance()
-  {
-    static OutputConverterRegistry registry;
-    return registry;
-  }
+  static OutputConverterRegistry & instance();
 
-  /// Register a converter factory for a single kind.
+  /// Add an unlabeled compatibility factory for a kind.
+  /// This factory takes priority for default lookup. Typed siblings remain
+  /// available for explicit message-type selection.
   void register_converter(std::string kind, OutputConverterFactory factory)
   {
-    kind_to_factory_[std::move(kind)] = std::move(factory);
+    auto & entries = kind_to_entries_[kind];
+    for (auto & entry : entries) {
+      if (entry.message_type.empty()) {
+        throw std::invalid_argument("Duplicate unlabeled output converter: " + kind);
+      }
+    }
+    entries.push_back({"", std::move(factory)});
   }
 
-  /// Create a converter for a specific kind and shape.  Returns nullptr if
-  /// no converter is registered for `kind` or the factory returns nullptr
-  /// for this `shape`.
+  /// Register a converter factory for a (kind, message_type) pair.
+  /// Registration order determines the default when multiple message types
+  /// support the requested shape.
+  void register_converter(
+    std::string kind, std::string message_type, OutputConverterFactory factory)
+  {
+    auto & entries = kind_to_entries_[kind];
+    for (auto & entry : entries) {
+      if (entry.message_type == message_type) {
+        throw std::invalid_argument("Duplicate output converter: " + kind + " / " + message_type);
+      }
+    }
+    entries.push_back({std::move(message_type), std::move(factory)});
+  }
+
+  /// Create a converter for a specific kind and shape, optionally selecting
+  /// a ROS message type. Default lookup tries the legacy factory first, then
+  /// typed factories in registration order, selecting one that supports shape.
+  /// Explicit selection tries typed factories before the legacy fallback.
   std::shared_ptr<TensorToMessageConverter> create_for_kind(
     const std::string & kind,
-    const std::vector<int64_t> & shape) const
+    const std::vector<int64_t> & shape,
+    const std::string & message_type = {}) const
   {
-    auto it = kind_to_factory_.find(kind);
-    if (it != kind_to_factory_.end()) {
-      return it->second(shape);
+    const auto kind_it = kind_to_entries_.find(kind);
+    if (kind_it == kind_to_entries_.end()) {
+      return nullptr;
+    }
+    if (message_type.empty()) {
+      for (const auto & entry : kind_it->second) {
+        if (entry.message_type.empty()) {
+          if (auto converter = entry.factory(shape)) {
+            return converter;
+          }
+        }
+      }
+    }
+    for (const auto & entry : kind_it->second) {
+      if (entry.message_type.empty()) {
+        continue;
+      }
+      if (!message_type.empty() && entry.message_type != message_type) {
+        continue;
+      }
+      auto converter = entry.factory(shape);
+      if (converter &&
+        (message_type.empty() || converter->get_message_type() == message_type))
+      {
+        return converter;
+      }
+    }
+    if (!message_type.empty()) {
+      for (const auto & entry : kind_it->second) {
+        if (entry.message_type.empty()) {
+          auto converter = entry.factory(shape);
+          if (converter && converter->get_message_type() == message_type) {
+            return converter;
+          }
+        }
+      }
     }
     return nullptr;
   }
 
 private:
   OutputConverterRegistry() = default;
-  std::unordered_map<std::string, OutputConverterFactory> kind_to_factory_;
+
+  struct ConverterEntry
+  {
+    std::string message_type;
+    OutputConverterFactory factory;
+  };
+  std::unordered_map<std::string, std::vector<ConverterEntry>> kind_to_entries_;
 };
 
-/// Initialize all built-in output converters.
-/// Must be called before using the registry.
-void initialize_output_converters();
 
 }  // namespace isaac_ros_deploy_converters

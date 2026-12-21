@@ -16,10 +16,10 @@
 
 #include <algorithm>
 #include <limits>
-#include <mutex>
 
 #include "isaac_ros_deploy_converters/converters/tensor_to_message_converter.hpp"
 #include "geometry_msgs/msg/twist.hpp"
+#include "geometry_msgs/msg/twist_stamped.hpp"
 #include "isaac_ros_deploy_interfaces/msg/body_command.hpp"
 #include "isaac_ros_deploy_interfaces/msg/joint_command.hpp"
 #include "isaac_ros_deploy_interfaces/msg/joint_command_trajectory.hpp"
@@ -378,8 +378,23 @@ public:
 };
 
 // ============================================================================
-// VelocityCommand converter (velocity_command → geometry_msgs/Twist)
+// VelocityCommand converters
 // ============================================================================
+
+void write_velocity_command(
+  const torch::Tensor & tensor,
+  geometry_msgs::msg::Twist & message,
+  const char * converter_name)
+{
+  const auto flat = tensor.contiguous().cpu().view({-1});
+  validate_float32_dtype(flat, converter_name);
+  const auto accessor = flat.accessor<float, 1>();
+  const int64_t size = flat.size(0);
+
+  if (size >= 1) {message.linear.x = static_cast<double>(accessor[0]);}
+  if (size >= 2) {message.linear.y = static_cast<double>(accessor[1]);}
+  if (size >= 3) {message.angular.z = static_cast<double>(accessor[2]);}
+}
 
 /// Converts a [lin_x, lin_y, ang_z] tensor to a Twist message.
 class VelocityCommandConverter
@@ -398,147 +413,110 @@ public:
     const std::shared_ptr<void> & msg,
     int64_t) const override
   {
-    auto & m = *static_cast<geometry_msgs::msg::Twist *>(msg.get());
-    const auto flat = tensor.contiguous().cpu().view({-1});
-    validate_float32_dtype(flat, "VelocityCommandConverter");
-    const auto accessor = flat.accessor<float, 1>();
-    const int64_t n = flat.size(0);
+    auto & message = *static_cast<geometry_msgs::msg::Twist *>(msg.get());
+    write_velocity_command(tensor, message, "VelocityCommandConverter");
+  }
+};
 
-    if (n >= 1) {m.linear.x = static_cast<double>(accessor[0]);}
-    if (n >= 2) {m.linear.y = static_cast<double>(accessor[1]);}
-    if (n >= 3) {m.angular.z = static_cast<double>(accessor[2]);}
+/// Converts a [lin_x, lin_y, ang_z] tensor to a stamped Twist message.
+class VelocityCommandStampedConverter
+  : public TypedOutputConverter<geometry_msgs::msg::TwistStamped>
+{
+public:
+  std::string get_kind() const override {return "velocity_command";}
+  std::string get_message_type() const override
+  {
+    return "geometry_msgs/msg/TwistStamped";
+  }
+
+  void write(
+    const torch::Tensor & tensor,
+    const std::vector<std::string> &,
+    const std::shared_ptr<void> & msg,
+    int64_t timestamp_ns) const override
+  {
+    auto & message = *static_cast<geometry_msgs::msg::TwistStamped *>(msg.get());
+    write_stamp(message.header, timestamp_ns);
+    write_velocity_command(tensor, message.twist, "VelocityCommandStampedConverter");
   }
 };
 
 }  // namespace
 
-void initialize_output_converters()
+void register_output_converters(OutputConverterRegistry & registry)
 {
-  static std::once_flag flag;
-  std::call_once(flag, []() {
-      auto & registry = OutputConverterRegistry::instance();
+  auto register_joint_converters = [&registry](
+    const std::string & kind,
+    JointCommandField command_field,
+    JointCommandTrajectoryField trajectory_field)
+    {
+      registry.register_converter(
+          kind, "isaac_ros_deploy_interfaces/msg/JointCommand",
+        [kind, command_field](const std::vector<int64_t> & shape) ->
+          std::shared_ptr<TensorToMessageConverter> {
+          if (shape.size() == 3) {return nullptr;}
+          return std::make_shared<JointCommandConverter>(kind, command_field);
+          });
+      registry.register_converter(
+          kind, "isaac_ros_deploy_interfaces/msg/JointCommandTrajectory",
+        [kind, trajectory_field](const std::vector<int64_t> & shape) ->
+          std::shared_ptr<TensorToMessageConverter> {
+          if (shape.size() != 3) {return nullptr;}
+          return std::make_shared<JointCommandTrajectoryConverter>(kind, trajectory_field);
+          });
+    };
 
-      using JCT = isaac_ros_deploy_interfaces::msg::JointCommandTrajectory;
-      using JC = isaac_ros_deploy_interfaces::msg::JointCommand;
+  using JCT = isaac_ros_deploy_interfaces::msg::JointCommandTrajectory;
+  using JC = isaac_ros_deploy_interfaces::msg::JointCommand;
 
-  // JointCommand output converters.  Shape-dispatched: 3D tensors [1, H, N]
-  // route to JointCommandTrajectoryConverter; 2D tensors fall back to the
-  // single-step JointCommandConverter.
-      registry.register_converter(
-    "joint_pos_targets",
-        [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
-          if (shape.size() == 3) {
-            return std::make_shared<JointCommandTrajectoryConverter>(
-              "joint_pos_targets", &JCT::position);
-          }
-          return std::make_shared<JointCommandConverter>("joint_pos_targets", &JC::position);
-    });
-      registry.register_converter(
-    "target/joint/position",
-        [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
-          if (shape.size() == 3) {
-            return std::make_shared<JointCommandTrajectoryConverter>(
-              "target/joint/position", &JCT::position);
-          }
-          return std::make_shared<JointCommandConverter>("target/joint/position", &JC::position);
-    });
-      registry.register_converter(
-    "joint_vel_targets",
-        [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
-          if (shape.size() == 3) {
-            return std::make_shared<JointCommandTrajectoryConverter>(
-              "joint_vel_targets", &JCT::velocity);
-          }
-          return std::make_shared<JointCommandConverter>("joint_vel_targets", &JC::velocity);
-    });
-      registry.register_converter(
-    "actions",
-        [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
-          if (shape.size() == 3) {
-            return std::make_shared<JointCommandTrajectoryConverter>(
-              "actions", &JCT::position);
-          }
-          return std::make_shared<JointCommandConverter>("actions", &JC::position);
-    });
-      registry.register_converter(
-    "stiffness_targets",
-        [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
-          if (shape.size() == 3) {
-            return std::make_shared<JointCommandTrajectoryConverter>(
-              "stiffness_targets", &JCT::kp);
-          }
-          return std::make_shared<JointCommandConverter>("stiffness_targets", &JC::kp);
-    });
-      registry.register_converter(
-    "kp",
-        [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
-          if (shape.size() == 3) {
-            return std::make_shared<JointCommandTrajectoryConverter>("kp", &JCT::kp);
-          }
-          return std::make_shared<JointCommandConverter>("kp", &JC::kp);
-    });
-      registry.register_converter(
-    "damping_targets",
-        [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
-          if (shape.size() == 3) {
-            return std::make_shared<JointCommandTrajectoryConverter>(
-              "damping_targets", &JCT::kd);
-          }
-          return std::make_shared<JointCommandConverter>("damping_targets", &JC::kd);
-    });
-      registry.register_converter(
-    "kd",
-        [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
-          if (shape.size() == 3) {
-            return std::make_shared<JointCommandTrajectoryConverter>("kd", &JCT::kd);
-          }
-          return std::make_shared<JointCommandConverter>("kd", &JC::kd);
-    });
-      registry.register_converter(
-    "joint_effort_targets",
-        [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
-          if (shape.size() == 3) {
-            return std::make_shared<JointCommandTrajectoryConverter>(
-              "joint_effort_targets", &JCT::effort);
-          }
-          return std::make_shared<JointCommandConverter>("joint_effort_targets", &JC::effort);
-    });
-      registry.register_converter(
-    "target/joint/effort",
-        [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
-          if (shape.size() == 3) {
-            return std::make_shared<JointCommandTrajectoryConverter>(
-              "target/joint/effort", &JCT::effort);
-          }
-          return std::make_shared<JointCommandConverter>("target/joint/effort", &JC::effort);
-    });
+  // JointCommand output converters. Shape-dispatched: 3D tensors [1, H, N]
+  // route to JointCommandTrajectoryConverter; other ranks use JointCommandConverter.
+  register_joint_converters("joint_pos_targets", &JC::position, &JCT::position);
+  register_joint_converters("target/joint/position", &JC::position, &JCT::position);
+  register_joint_converters("joint_vel_targets", &JC::velocity, &JCT::velocity);
+  register_joint_converters("actions", &JC::position, &JCT::position);
+  register_joint_converters("stiffness_targets", &JC::kp, &JCT::kp);
+  register_joint_converters("kp", &JC::kp, &JCT::kp);
+  register_joint_converters("damping_targets", &JC::kd, &JCT::kd);
+  register_joint_converters("kd", &JC::kd, &JCT::kd);
+  register_joint_converters("joint_effort_targets", &JC::effort, &JCT::effort);
+  register_joint_converters("target/joint/effort", &JC::effort, &JCT::effort);
 
   // BodyCommand output converters.  No chunk analog today; return nullptr
   // for 3D shapes so OutputBuilder's filter logs a warning.
-      registry.register_converter(
+  registry.register_converter(
     "body_rot_target",
-        [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
-          if (shape.size() == 3) {return nullptr;}
-          return std::make_shared<BodyRotTargetConverter>();
+    "isaac_ros_deploy_interfaces/msg/BodyCommand",
+    [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
+      if (shape.size() == 3) {return nullptr;}
+      return std::make_shared<BodyRotTargetConverter>();
     });
-      registry.register_converter(
+  registry.register_converter(
     "body_ang_vel_target",
-        [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
-          if (shape.size() == 3) {return nullptr;}
-          return std::make_shared<BodyAngVelTargetConverter>();
+    "isaac_ros_deploy_interfaces/msg/BodyCommand",
+    [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
+      if (shape.size() == 3) {return nullptr;}
+      return std::make_shared<BodyAngVelTargetConverter>();
     });
 
-  // VelocityCommand output converter (velocity_command → Twist).  Handles both
+  // VelocityCommand output converters. Handles both
   // 2D [1, 3] and 3D [1, H, 3] tensor shapes; for 3D chunks, flatten picks up
   // step 0's (lin_x, lin_y, ang_z) as the single-step target.  Full chunk
   // playback for the base-velocity channel is a future task.
-      registry.register_converter(
+  registry.register_converter(
     "velocity_command",
-        [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
-          (void)shape;
-          return std::make_shared<VelocityCommandConverter>();
+    "geometry_msgs/msg/Twist",
+    [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
+      (void)shape;
+      return std::make_shared<VelocityCommandConverter>();
     });
-  });
+  registry.register_converter(
+    "velocity_command",
+    "geometry_msgs/msg/TwistStamped",
+    [](const std::vector<int64_t> & shape) -> std::shared_ptr<TensorToMessageConverter> {
+      (void)shape;
+      return std::make_shared<VelocityCommandStampedConverter>();
+    });
 }
 
 }  // namespace isaac_ros_deploy_converters

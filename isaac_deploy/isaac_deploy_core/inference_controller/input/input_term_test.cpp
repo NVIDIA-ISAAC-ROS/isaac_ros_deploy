@@ -52,6 +52,7 @@ TEST(InputTermTest, ParsesLeappTemporalAxis) {
     ASSERT_TRUE(result.has_value());
     EXPECT_TRUE(result->element_names[1].empty());
     EXPECT_EQ(result->element_names[2], std::vector<std::string>({"hip", "knee", "ankle"}));
+    EXPECT_EQ(result->temporal_sampling, (TemporalSampling{.axis = 1, .period_ms = 20.0}));
 }
 
 TEST(InputTermTest, IgnoresUnusedIncompleteLeappTemporalMetadata) {
@@ -64,6 +65,7 @@ TEST(InputTermTest, IgnoresUnusedIncompleteLeappTemporalMetadata) {
     auto result = InputTermConfig::create_from_yaml(yaml);
     ASSERT_TRUE(result.has_value());
     EXPECT_TRUE(result->element_names[1].empty());
+    EXPECT_FALSE(result->temporal_sampling.has_value());
 }
 
 TEST(InputTermTest, IgnoresUnusedInvalidTemporalPeriod) {
@@ -77,6 +79,7 @@ TEST(InputTermTest, IgnoresUnusedInvalidTemporalPeriod) {
     auto result = InputTermConfig::create_from_yaml(yaml);
     ASSERT_TRUE(result.has_value());
     EXPECT_TRUE(result->element_names[1].empty());
+    EXPECT_FALSE(result->temporal_sampling.has_value());
 }
 
 TEST(InputTermTest, EmptyKindDefaultsSourceToName) {

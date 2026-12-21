@@ -29,6 +29,7 @@
 #include "isaac_common/tracing/nvtx_scope.hpp"
 #include "isaac_deploy_core/inference_controller/config_parser.hpp"
 #include "isaac_deploy_core/inference_controller/safetensors_loader.hpp"
+#include "isaac_ros_deploy_converters/converters/converter_plugin_loader.hpp"
 #include "isaac_ros_deploy_ros2_control/adapters/command_interface_adapter.hpp"
 #include "isaac_ros_deploy_ros2_control/adapters/state_interface_adapter.hpp"
 #include "isaac_ros_deploy_ros2_control/controllers/leapp_backend_mapping.hpp"
@@ -97,7 +98,8 @@ controller_interface::CallbackReturn InferenceController::on_init()
   try {
     auto_declare<std::string>("config_path", "");
     auto_declare<std::string>("model_path", "");
-    auto_declare<int>("decimation", 4);
+    auto_declare<int>("decimation", 0);
+    auto_declare<bool>("use_cpu", false);
     auto_declare<std::string>("command_prefix", "");
     auto_declare<std::string>("command_suffix", "");
     auto_declare<std::string>("joint_name_prefix", "");
@@ -120,7 +122,6 @@ controller_interface::CallbackReturn InferenceController::on_configure(
 {
   config_path_ = get_node()->get_parameter("config_path").as_string();
   model_path_ = get_node()->get_parameter("model_path").as_string();
-  decimation_ = get_node()->get_parameter("decimation").as_int();
   command_prefix_ = get_node()->get_parameter("command_prefix").as_string();
   command_suffix_ = get_node()->get_parameter("command_suffix").as_string();
   joint_name_prefix_ = get_node()->get_parameter("joint_name_prefix").as_string();
@@ -133,10 +134,6 @@ controller_interface::CallbackReturn InferenceController::on_configure(
 
   if (config_path_.empty()) {
     RCLCPP_ERROR(get_node()->get_logger(), "config_path parameter is required");
-    return controller_interface::CallbackReturn::ERROR;
-  }
-  if (decimation_ <= 0) {
-    RCLCPP_ERROR(get_node()->get_logger(), "decimation must be positive");
     return controller_interface::CallbackReturn::ERROR;
   }
   if (!std::isfinite(topic_input_timeout_ms) || topic_input_timeout_ms < 0.0) {
@@ -177,13 +174,21 @@ controller_interface::CallbackReturn InferenceController::on_configure(
   // Initialize the converter registries needed by this controller.
   initialize_state_interface_converters();
   initialize_command_interface_converters();
-  isaac_ros_deploy_converters::initialize_input_converters();
+  try {
+    isaac_ros_deploy_converters::load_converter_plugins(
+      get_node()->get_logger(), "isaac_ros_deploy_converters::BuiltInConverterPlugin");
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Failed to load converter plugins: %s", e.what());
+    return controller_interface::CallbackReturn::ERROR;
+  }
 
   if (!load_config()) {
     return controller_interface::CallbackReturn::ERROR;
   }
 
-  create_topic_subscriptions();
+  if (!create_topic_subscriptions()) {
+    return controller_interface::CallbackReturn::ERROR;
+  }
 
   // Latched `~/is_active` publisher — emits once when `core_activated_` first
   // flips true.  Subscribers created after that still receive the message
@@ -241,6 +246,16 @@ bool InferenceController::load_config()
         "got %zu models", graph_result->models.size());
       return false;
     }
+    const auto decimation = isaac_deploy_core::resolve_decimation(
+      get_node()->get_parameter("decimation").as_int(), get_update_rate(),
+      graph_result->frequency_hz);
+    if (!decimation.has_value()) {
+      RCLCPP_ERROR(
+        get_node()->get_logger(), "Invalid decimation: %s",
+        std::string(decimation.error().message).c_str());
+      return false;
+    }
+    decimation_ = *decimation;
     auto sections_result = isaac_deploy_core::merge_graph_to_model_config(*graph_result, yaml);
     if (!sections_result.has_value()) {
       RCLCPP_ERROR(
@@ -287,7 +302,8 @@ bool InferenceController::load_config()
           term.name.c_str(), term.kind.c_str(), term.source.c_str());
       } else {
         // Topic input — subscribe to ROS topic via converter.
-        topic_source_configs_.push_back({term.source, term.kind, term.shape});
+        topic_source_configs_.push_back(
+          {term.source, term.kind, term.shape, term.source_temporal_sampling()});
         RCLCPP_INFO(
           get_node()->get_logger(), "Found topic input: %s (kind: %s, source: %s)",
           term.name.c_str(), term.kind.c_str(), term.source.c_str());
@@ -342,6 +358,7 @@ bool InferenceController::load_config()
       return false;
     }
     runner_config.runner_type = *runner_type;
+    runner_config.use_cpu = get_node()->get_parameter("use_cpu").as_bool();
     // Command-line parameter overrides YAML.
     if (!model_path_.empty()) {
       runner_config.model_path = model_path_;
@@ -363,8 +380,9 @@ bool InferenceController::load_config()
     }
 
     RCLCPP_INFO(
-      get_node()->get_logger(), "Using model: %s (runner: %s)",
-      runner_config.model_path.c_str(), runner_config.runner_type.c_str());
+      get_node()->get_logger(), "Using model: %s (runner: %s, use_cpu: %s)",
+      runner_config.model_path.c_str(), runner_config.runner_type.c_str(),
+      runner_config.use_cpu ? "true" : "false");
 
     // Create the core inference controller.
     isaac_deploy_core::InferenceControllerConfig config;
@@ -395,12 +413,12 @@ bool InferenceController::load_config()
       std::make_unique<isaac_deploy_core::InferenceController>(
       std::move(controller_result.value()));
 
-    // Trigger TensorRT JIT compilation now, in on_configure(), before the real-time
-    // control loop starts.  Without this, the first runner_->run() call inside
-    // update() would block for ~400 ms, freezing the entire control thread
-    // (including the gantry).  on_configure() runs outside the real-time thread
-    // so the stall is harmless here.
-    RCLCPP_INFO(get_node()->get_logger(), "Running inference warmup (TensorRT compilation)...");
+    // Run one inference now, in on_configure(), before the real-time control loop starts.
+    // The first inference does one-time setup (for example ~400 ms of TensorRT JIT
+    // compilation on the GPU). Inside update() it would freeze the entire control thread
+    // (including the gantry). on_configure() runs outside the real-time thread, so the
+    // stall is harmless here.
+    RCLCPP_INFO(get_node()->get_logger(), "Running inference warmup...");
     auto warmup_result = inference_controller_->warmup();
     if (!warmup_result.has_value()) {
       RCLCPP_WARN(get_node()->get_logger(), "Inference warmup failed: %s",
@@ -416,7 +434,7 @@ bool InferenceController::load_config()
   }
 }
 
-void InferenceController::create_topic_subscriptions()
+bool InferenceController::create_topic_subscriptions()
 {
   topic_groups_.clear();
   auto & registry = isaac_ros_deploy_converters::MessageToTensorConverterRegistry::instance();
@@ -445,19 +463,25 @@ void InferenceController::create_topic_subscriptions()
   // Group topic sources by resolved topic to share subscriptions.
   std::unordered_map<std::string, std::unique_ptr<TopicGroup>> groups_by_topic;
 
-  size_t skipped_converters = 0;
   for (const auto & topic_config : topic_source_configs_) {
     const auto message_type_override = resolve_message_type(topic_config.source);
     auto converter = registry.create_for_kind(
       topic_config.kind, topic_config.source, message_type_override);
     if (!converter) {
-      RCLCPP_WARN(
+      RCLCPP_ERROR(
         get_node()->get_logger(),
-        "No converter found for kind '%s' (source '%s'), skipping — "
-        "this input will use zero tensors",
-        topic_config.kind.c_str(), topic_config.source.c_str());
-      ++skipped_converters;
-      continue;
+        "No converter found for kind '%s' (source '%s', message type '%s')",
+        topic_config.kind.c_str(), topic_config.source.c_str(),
+        message_type_override.empty() ? "default" : message_type_override.c_str());
+      return false;
+    }
+    try {
+      converter->configure({topic_config.shape, topic_config.temporal_sampling});
+    } catch (const std::exception & error) {
+      RCLCPP_ERROR(
+        get_node()->get_logger(), "Cannot convert topic input '%s' (kind '%s'): %s",
+        topic_config.source.c_str(), topic_config.kind.c_str(), error.what());
+      return false;
     }
 
     const std::string topic = resolve_topic(topic_config.source);
@@ -477,17 +501,10 @@ void InferenceController::create_topic_subscriptions()
           "Message type conflict for topic '%s': '%s' vs '%s' (source '%s')",
           topic.c_str(), it->second->message_type.c_str(),
           message_type.c_str(), topic_config.source.c_str());
-        continue;
+        return false;
       }
       it->second->entries.push_back({topic_config.source, converter});
     }
-  }
-
-  if (skipped_converters > 0) {
-    RCLCPP_WARN(
-      get_node()->get_logger(),
-      "%zu of %zu topic inputs have no converter and will use zero tensors",
-      skipped_converters, topic_source_configs_.size());
   }
 
   // Create one generic subscription per topic group.
@@ -496,7 +513,17 @@ void InferenceController::create_topic_subscriptions()
         auto sample = std::make_shared<TopicGroup::TopicSample>();
         sample->message = msg;
         sample->receive_time_ns = get_node()->now().nanoseconds();
-        grp->rt_msg_buffer.writeFromNonRT(sample);
+        std::lock_guard<std::mutex> lock(grp->retained_samples_mutex);
+        grp->retained_samples.push_back(sample);
+        grp->rt_msg_buffer.set(
+          [&sample](std::shared_ptr<TopicGroup::TopicSample> & slot) {
+            slot = sample;
+          });
+        std::erase_if(
+          grp->retained_samples,
+          [](const std::shared_ptr<TopicGroup::TopicSample> & s) {
+            return s.use_count() == 1;
+          });
       };
 
     group->subscription = get_node()->create_generic_subscription(
@@ -514,6 +541,7 @@ void InferenceController::create_topic_subscriptions()
 
     topic_groups_.push_back(std::move(group));
   }
+  return true;
 }
 
 controller_interface::InterfaceConfiguration
@@ -682,24 +710,33 @@ bool InferenceController::try_activate_core()
 {
   // Check that all topic groups have received at least one message.
   for (const auto & group : topic_groups_) {
-    const auto sample = *group->rt_msg_buffer.readFromRT();
+    const auto sample = group->read_latest_from_rt();
     if (!sample || !sample->message) {
       return false;
     }
   }
 
-  // Convert first messages and populate TensorSpecs from converters.
-  for (const auto & group : topic_groups_) {
-    const auto sample = *group->rt_msg_buffer.readFromRT();
+  // Convert first messages and populate TensorSpecs from converters. A message that cannot be
+  // converted keeps the core inactive until a valid one arrives.
+  const rclcpp::Time stamp = get_node()->now();
+  try {
+    for (const auto & group : topic_groups_) {
+      const auto sample = group->read_latest_from_rt();
 
-    for (const auto & entry : group->entries) {
-      auto it = source_to_input_idx_.find(entry.source);
-      if (it != source_to_input_idx_.end()) {
-        inputs_[it->second].tensor = entry.converter->convert(sample->message);
-        inputs_[it->second].timestamp_ns = sample->receive_time_ns;
-        input_specs_[it->second] = entry.converter->get_tensor_spec();
+      for (const auto & entry : group->entries) {
+        auto it = source_to_input_idx_.find(entry.source);
+        if (it != source_to_input_idx_.end()) {
+          inputs_[it->second].tensor = entry.converter->convert_at(sample->message, stamp);
+          inputs_[it->second].timestamp_ns = sample->receive_time_ns;
+          input_specs_[it->second] = entry.converter->get_tensor_spec();
+        }
       }
     }
+  } catch (const std::exception & error) {
+    RCLCPP_ERROR_THROTTLE(
+      get_node()->get_logger(), *get_node()->get_clock(), 1000,
+      "Could not convert a topic input, keeping the controller inactive: %s", error.what());
+    return false;
   }
 
   // Activate the core controller with complete TensorSpecs.
@@ -837,9 +874,17 @@ controller_interface::CallbackReturn InferenceController::on_deactivate(
   debug_recurrent_output_names_.clear();
   debug_recurrent_output_indices_.clear();
 
-  // Clear latest messages from topic groups.
+  // Clear latest messages and converter state from topic groups.
   for (auto & group : topic_groups_) {
-    group->rt_msg_buffer.writeFromNonRT(nullptr);
+    {
+      std::lock_guard<std::mutex> lock(group->retained_samples_mutex);
+      group->rt_msg_buffer.set(nullptr);
+      group->cached_sample.reset();
+      group->retained_samples.clear();
+    }
+    for (auto & entry : group->entries) {
+      entry.converter->reset();
+    }
   }
 
   RCLCPP_INFO(get_node()->get_logger(), "InferenceController deactivated");
@@ -881,16 +926,18 @@ controller_interface::return_type InferenceController::update(
     if (!try_activate_core()) {
       std::string pending_topics;
       for (const auto & group : topic_groups_) {
-        const auto sample = *group->rt_msg_buffer.readFromRT();
+        const auto sample = group->read_latest_from_rt();
         if (!sample || !sample->message) {
           if (!pending_topics.empty()) {pending_topics += ", ";}
           pending_topics += "'" + group->topic + "'";
         }
       }
-      RCLCPP_INFO_THROTTLE(
-        get_node()->get_logger(), *get_node()->get_clock(), 5000,
-        "Waiting for topic messages before activating core controller: %s",
-        pending_topics.c_str());
+      if (!pending_topics.empty()) {
+        RCLCPP_INFO_THROTTLE(
+          get_node()->get_logger(), *get_node()->get_clock(), 5000,
+          "Waiting for topic messages before activating core controller: %s",
+          pending_topics.c_str());
+      }
       return controller_interface::return_type::OK;
     }
   }
@@ -920,17 +967,30 @@ controller_interface::return_type InferenceController::update(
   static const nvidia::isaac_ros::tracing::RegisteredName topic_inputs_name{"ctrl:topic_inputs"};
   nvidia::isaac_ros::tracing::ScopedRange topic_inputs_span{
     topic_inputs_name, nvidia::isaac_ros::tracing::kColorTopicInput};
-  for (const auto & group : topic_groups_) {
-    const auto sample = *group->rt_msg_buffer.readFromRT();
-    if (!sample || !sample->message) {continue;}
+  // Topic producers stamp messages with the node clock (ROS or sim time), which can differ from
+  // the controller manager's update clock, so time-dependent inputs are evaluated on the former.
+  const rclcpp::Time stamp = get_node()->now();
+  try {
+    for (const auto & group : topic_groups_) {
+      const auto sample = group->read_latest_from_rt();
+      if (!sample || !sample->message) {continue;}
 
-    for (const auto & entry : group->entries) {
-      auto it = source_to_input_idx_.find(entry.source);
-      if (it != source_to_input_idx_.end()) {
-        inputs_[it->second].tensor = entry.converter->convert(sample->message);
-        inputs_[it->second].timestamp_ns = sample->receive_time_ns;
+      for (const auto & entry : group->entries) {
+        auto it = source_to_input_idx_.find(entry.source);
+        if (it != source_to_input_idx_.end()) {
+          inputs_[it->second].tensor = entry.converter->convert_at(sample->message, stamp);
+          inputs_[it->second].timestamp_ns = sample->receive_time_ns;
+        }
       }
     }
+  } catch (const std::exception & error) {
+    // A malformed message must not escape the control loop; hold like for a stale input.
+    command_adapter_->invalidate_command_interfaces();
+    invalidate_reference_inputs();
+    RCLCPP_ERROR_THROTTLE(
+      get_node()->get_logger(), *get_node()->get_clock(), 1000,
+      "Could not convert a topic input, invalidating policy commands: %s", error.what());
+    return controller_interface::return_type::OK;
   }
   topic_inputs_span.end();
 
@@ -1126,7 +1186,7 @@ bool InferenceController::topic_inputs_are_fresh(int64_t current_time_ns) const
   }
 
   for (const auto & group : topic_groups_) {
-    const auto sample = *group->rt_msg_buffer.readFromRT();
+    const auto sample = group->read_latest_from_rt();
     if (!sample || !sample->message) {
       return false;
     }

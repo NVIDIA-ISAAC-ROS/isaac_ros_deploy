@@ -30,7 +30,7 @@
 #include "hardware_interface/version.h"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_lifecycle/state.hpp"
-#include "realtime_tools/realtime_buffer.hpp"
+#include "realtime_tools/realtime_thread_safe_box.hpp"
 #include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
 
@@ -176,7 +176,7 @@ private:
   std::array<double, kImuStateCount> imu_state_{};
   StringMap<size_t> imu_name_to_index_;
 
-  // Buffered sensor data from subscription callbacks (lock-free via RealtimeBuffer).
+  // Buffered sensor data from subscription callbacks (RT-safe via RealtimeThreadSafeBox).
   struct JointStateData
   {
     std::vector<double> positions;
@@ -184,14 +184,16 @@ private:
     std::vector<double> efforts;
     rclcpp::Time stamp{0, 0, RCL_ROS_TIME};
   };
-  realtime_tools::RealtimeBuffer<JointStateData> joint_state_buf_;
+  realtime_tools::RealtimeThreadSafeBox<JointStateData> joint_state_buf_;
+  rclcpp::Time last_joint_stamp_{0, 0, RCL_ROS_TIME};
 
   struct ImuData
   {
     std::array<double, kImuStateCount> values{};
     rclcpp::Time stamp{0, 0, RCL_ROS_TIME};
   };
-  realtime_tools::RealtimeBuffer<ImuData> imu_buf_;
+  realtime_tools::RealtimeThreadSafeBox<ImuData> imu_buf_;
+  rclcpp::Time last_imu_stamp_{0, 0, RCL_ROS_TIME};
 
   // Pre-allocated command message: per-joint position + velocity targets.
   // The effort field is left unused; the Isaac Sim actuators extension runs

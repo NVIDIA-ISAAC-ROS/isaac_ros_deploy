@@ -16,11 +16,15 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp/serialization.hpp"
@@ -30,6 +34,16 @@
 
 namespace isaac_ros_deploy_converters
 {
+
+/// The policy input a converter fills, from the LEAPP term metadata.
+struct InputTermLayout
+{
+  /// Expected input shape, including the leading batch dimension.
+  std::vector<int64_t> shape;
+  /// Set if the input is a time series whose samples the converter must provide. Empty for
+  /// single-frame inputs and for inputs whose history the runtime accumulates itself.
+  std::optional<isaac_deploy_core::TemporalSampling> temporal_sampling;
+};
 
 /// Abstract base class for message-to-tensor converters.
 ///
@@ -46,15 +60,35 @@ public:
   /// The ROS message type this converter consumes (e.g., "sensor_msgs/msg/JointState").
   virtual std::string get_message_type() const = 0;
 
+  /// Describe the input this converter fills. Called once before the first conversion.
+  /// Converters whose output layout depends on the policy (e.g., the number and spacing of
+  /// trajectory samples) read it here; others ignore it.
+  /// Throws std::invalid_argument if the converter cannot produce this layout.
+  virtual void configure(const InputTermLayout & layout) {(void)layout;}
+
   /// Convert a serialized ROS message to a single tensor.
   /// @param msg Serialized ROS message.
   /// @return Tensor in message order (no reordering).
   virtual torch::Tensor convert(
     const std::shared_ptr<rclcpp::SerializedMessage> & msg) = 0;
 
+  /// Convert the latest message for a policy evaluation at `stamp`.
+  /// Runtimes call this every evaluation, also when no new message arrived. Converters whose
+  /// output depends on the evaluation time (e.g., reference trajectories) override it.
+  virtual torch::Tensor convert_at(
+    const std::shared_ptr<rclcpp::SerializedMessage> & msg, const rclcpp::Time & stamp)
+  {
+    (void)stamp;
+    return convert(msg);
+  }
+
   /// Get TensorSpec with element names in message order (for reordering).
   /// Called once during activation, not every tick.
   virtual isaac_deploy_core::TensorSpec get_tensor_spec() const {return {};}
+
+  /// Forget state derived from earlier messages. Runtimes call this when they deactivate, so
+  /// that the next activation starts from the next message only.
+  virtual void reset() {}
 };
 
 /// Factory function type for creating message-to-tensor converters.
@@ -65,18 +99,11 @@ using MessageToTensorConverterFactory =
 
 /// Registry for message-to-tensor converters.
 ///
-/// Each converter is registered under a single kind. Lookup is by kind.
-// TODO(lgulich): Replace with ConverterRegistry<MessageToTensorConverter>
-// from isaac_ros_deploy_ros2_control/converters/converter_registry.hpp
-// (move template to shared package).
+/// Lookup is by (semantic kind, ROS message type), with a default per kind.
 class MessageToTensorConverterRegistry
 {
 public:
-  static MessageToTensorConverterRegistry & instance()
-  {
-    static MessageToTensorConverterRegistry registry;
-    return registry;
-  }
+  static MessageToTensorConverterRegistry & instance();
 
   /// Register a converter factory for a (kind, message_type) pair.
   /// The first message type registered for a given kind becomes the default.
@@ -84,10 +111,14 @@ public:
     std::string kind, std::string message_type, MessageToTensorConverterFactory factory)
   {
     auto & entry = kind_to_entry_[kind];
-    if (entry.default_message_type.empty()) {
-      entry.default_message_type = message_type;
+    const bool inserted = entry.type_to_factory.emplace(
+      message_type, std::move(factory)).second;
+    if (!inserted) {
+      throw std::invalid_argument("Duplicate input converter: " + kind + " / " + message_type);
     }
-    entry.type_to_factory[std::move(message_type)] = std::move(factory);
+    if (entry.default_message_type.empty()) {
+      entry.default_message_type = std::move(message_type);
+    }
   }
 
   /// Create a converter for a specific kind, optionally specifying message_type.
@@ -123,9 +154,5 @@ private:
   };
   std::unordered_map<std::string, KindEntry> kind_to_entry_;
 };
-
-/// Initialize all built-in input converters.
-/// Must be called before using the registry.
-void initialize_input_converters();
 
 }  // namespace isaac_ros_deploy_converters

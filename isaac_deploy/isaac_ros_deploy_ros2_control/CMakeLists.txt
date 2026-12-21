@@ -28,8 +28,8 @@ find_package(ament_cmake_python REQUIRED)
 
 # Find isaac_deploy_core first - it exports LibTorch and ONNX Runtime for us.
 find_package(isaac_deploy_core REQUIRED)
-find_package(isaac_ros_deploy_converters REQUIRED)
 find_package(isaac_common REQUIRED)
+find_package(isaac_ros_deploy_converters_core REQUIRED)
 
 find_package(controller_interface REQUIRED)
 find_package(controller_manager_msgs REQUIRED)
@@ -224,7 +224,7 @@ ament_target_dependencies(isaac_ros_deploy_ros2_control_controllers
   std_msgs
   urdf
   isaac_ros_deploy_interfaces
-  isaac_ros_deploy_converters
+  isaac_ros_deploy_converters_core
 )
 target_link_libraries(isaac_ros_deploy_ros2_control_controllers
   leapp_backend_mapping
@@ -232,7 +232,8 @@ target_link_libraries(isaac_ros_deploy_ros2_control_controllers
   isaac_deploy_core::config_parser
   isaac_deploy_core::inference_controller
   isaac_deploy_core::safetensors_loader
-  isaac_ros_deploy_converters::converters
+  isaac_ros_deploy_converters_core::converter_interfaces
+  isaac_ros_deploy_converters_core::converter_plugin_loader
   safety_controller
   isaac_ros_inverse_dynamics::inverse_dynamics_solver
   ${TORCH_LIBRARIES}
@@ -434,7 +435,7 @@ ament_export_dependencies(
   controller_manager_msgs
   hardware_interface
   isaac_deploy_core
-  isaac_ros_deploy_converters
+  isaac_ros_deploy_converters_core
   isaac_ros_deploy_interfaces
   isaac_ros_inverse_dynamics
   pluginlib
